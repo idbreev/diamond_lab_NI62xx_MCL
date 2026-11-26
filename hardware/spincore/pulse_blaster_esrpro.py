@@ -26,6 +26,9 @@ import ctypes.util
 import platform
 import numpy as np
 from collections import OrderedDict
+from functools import wraps
+
+from hardware.spincore.odmr_timing import lockin_program, make_timing
 
 from interface.pulser_interface import PulserInterface
 from interface.pulser_interface import PulserConstraints
@@ -34,6 +37,17 @@ from core.module import Base
 from core.configoption import ConfigOption
 from core.util.mutex import Mutex
 from core.util.network import netobtain
+
+
+def _needs_idle_pulser(method):
+    """Keep manual and pulsed controls from overwriting an ODMR block."""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self.threadlock:
+            if self._lockin_saved_channels is not None:
+                raise RuntimeError('The PulseBlaster is running a lock-in measurement.')
+            return method(self, *args, **kwargs)
+    return guarded
 
 
 class PulseBlasterESRPRO(Base, PulserInterface):
@@ -222,7 +236,9 @@ class PulseBlasterESRPRO(Base, PulserInterface):
         super().__init__(**kwargs)
 
         #locking for thread safety
-        self.threadlock = Mutex()
+        self.threadlock = Mutex(recursive=True)
+        self._static_channels = ()
+        self._lockin_saved_channels = None
 
     def on_activate(self):
         """ Initialization performed during activation of the module. """
@@ -722,6 +738,7 @@ class PulseBlasterESRPRO(Base, PulserInterface):
     # wrapped routines as a basis to perform the desired task.
     # =========================================================================
 
+    @_needs_idle_pulser
     def write_pulse_form(self, sequence_list, loop=True):
         """ The higher level function, which creates the actual sequences.
 
@@ -751,6 +768,7 @@ class PulseBlasterESRPRO(Base, PulserInterface):
                                           length=sequence_list[0]['length'],
                                           immediate_start=False)
 
+        self._static_channels = None
         self.start_programming()
         start_pulse = self._convert_pulse_to_inst(
                             sequence_list[0]['active_channels'],
@@ -1096,6 +1114,7 @@ class PulseBlasterESRPRO(Base, PulserInterface):
     # A bit higher methods for using the card as switch
     # =========================================================================
 
+    @_needs_idle_pulser
     def activate_channels(self, ch_list, length=100e-9, immediate_start=True):
         """ Set specific channels to high, all others to low.
 
@@ -1121,17 +1140,80 @@ class PulseBlasterESRPRO(Base, PulserInterface):
 
         bitmask = self._convert_to_bitmask(ch_list)
 
-        self.start_programming()
+        rc = self.start_programming()
+        if rc < 0:
+            return rc
         retval = self._write_pulse(flags=self.ON | bitmask,
                                    inst=self.BRANCH,
                                    inst_data=0,
                                    length=length)
-        self.stop_programming()
+        end_rc = self.stop_programming()
+        if min(retval, end_rc) < 0:
+            return min(retval, end_rc)
 
         if immediate_start:
-            self.start()
+            start_rc = self.start()
+            if start_rc < 0:
+                return start_rc
+        self._static_channels = tuple(ch_list)
+        self._currently_loaded_waveform = ''
 
         return retval
+
+    def lockin_timing(self, acquisition_hz, requested_hz, delay_ns=800, shared_mw=False):
+        return make_timing(self._clock_freq, self._min_instr_len,
+                           acquisition_hz, requested_hz, delay_ns, shared_mw)
+
+    @staticmethod
+    def _lockin_check(rc, operation):
+        if rc < 0:
+            raise RuntimeError('PulseBlaster failed to {} (error {}).'.format(operation, rc))
+
+    def lockin_prepare(self, timing, n_pairs, laser_channel=0, mw_channel=1, marker_channel=3,
+                       shared_mw=False):
+        """Write the marker program. The NI counter must be armed before lockin_start."""
+        with self.threadlock:
+            if self._lockin_saved_channels is not None:
+                raise RuntimeError('Another lock-in block already owns the PulseBlaster.')
+            if self._static_channels is None and self.get_status_bit() & (4 | 8):
+                raise RuntimeError('Another waveform is active on the PulseBlaster.')
+            saved = self._static_channels or ()
+            words = lockin_program(timing, n_pairs, laser_channel, mw_channel, marker_channel,
+                                   self._convert_to_bitmask(saved), shared_mw)
+            self._lockin_saved_channels = saved
+            try:
+                self._lockin_check(self.stop(), 'stop before programming')
+                self._lockin_check(self.start_programming(), 'start programming')
+                try:
+                    for index, (flags, ticks, opcode, data) in enumerate(words):
+                        addr = self._write_pulse(self.ON | flags, getattr(self, opcode), data,
+                                                 ticks / timing.clock_hz)
+                        self._lockin_check(addr, 'write instruction {}'.format(index))
+                        if addr != index:
+                            raise RuntimeError('Unexpected PulseBlaster instruction address.')
+                finally:
+                    self._lockin_check(self.stop_programming(), 'finish programming')
+            except Exception:
+                self.lockin_finish()
+                raise
+
+    def lockin_start(self):
+        with self.threadlock:
+            if self._lockin_saved_channels is None:
+                raise RuntimeError('Prepare the PulseBlaster lock-in block before starting.')
+            self._lockin_check(self.start(), 'start the lock-in marker program')
+
+    def lockin_finish(self):
+        """Stop the marker program and restore the previous static outputs."""
+        with self.threadlock:
+            if self._lockin_saved_channels is None:
+                return
+            saved = self._lockin_saved_channels
+            self._lockin_saved_channels = None
+            try:
+                self._lockin_check(self.stop(), 'stop the lock-in marker program')
+            finally:
+                self._lockin_check(self.activate_channels(saved), 'restore the static outputs')
 
     def constant_output(self, active_channels=[]):
         """ Output a constant (DC) state on the given digital channels.
@@ -1397,6 +1479,7 @@ class PulseBlasterESRPRO(Base, PulserInterface):
         return constraints
 
 
+    @_needs_idle_pulser
     def pulser_on(self):
         """ Switches the pulsing device on.
 
@@ -1404,6 +1487,7 @@ class PulseBlasterESRPRO(Base, PulserInterface):
         """
         return self.start()
 
+    @_needs_idle_pulser
     def pulser_off(self):
         """ Switches the pulsing device off.
 

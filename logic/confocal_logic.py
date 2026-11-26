@@ -24,6 +24,7 @@ from collections import OrderedDict
 from copy import copy
 import time
 import datetime
+from pathlib import Path
 import numpy as np
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -299,6 +300,8 @@ class ConfocalLogic(GenericLogic):
         self._zscan = False
         self._3Dscan = False
         self._3DscanODMR = False
+        self._lockin_map = False
+        self._lockin_map_path = None
         self.stopRequested = False
         self.depth_scan_dir_is_xz = True
         self.depth_img_is_xz = True
@@ -417,6 +420,9 @@ class ConfocalLogic(GenericLogic):
             self._3DscanODMR = True
         else:
             self._3DscanODMR = False
+        self._lockin_map = (self._3DscanODMR and
+                            bool(getattr(self._odmr_counter, 'hardware_lockin', False)))
+        self._lockin_map_path = None
         if self._zscan:
             self._zscan_continuable = True
         else:
@@ -516,7 +522,7 @@ class ConfocalLogic(GenericLogic):
                 self._Z = np.linspace(z1, z2, max(self.z_resolution, 2))
                 self._ZL = self._Z
                 self._return_ZL = np.linspace(self._ZL[-1], self._ZL[0], self.return_slowness)
-            if self._3DscanODMR:
+            if self._3DscanODMR and not self._lockin_map:
                 # Define the start and end frequencies and number of points for ODMR
                 start_frequency = self._odmr_counter.mw_starts[0]
                 print("Test start_frequency: ", start_frequency)
@@ -616,7 +622,7 @@ class ConfocalLogic(GenericLogic):
             # in case of 3D xy scan, use the z-start as the z coordinate
             if self._3Dscan:
                 self.xy_image[:, :, 2] = z1 * np.ones((len(self._image_vert_axis), len(self._X)))
-            if self._3DscanODMR:
+            if self._3DscanODMR and not self._lockin_map:
                 self.xy_image = np.zeros((
                     len(self._image_vert_axis),
                     len(self._X),
@@ -786,7 +792,7 @@ class ConfocalLogic(GenericLogic):
         image = self.depth_image if self._zscan else self.xy_image
         n_ch = len(self.get_scanner_axes())
         s_ch = len(self.get_scanner_count_channels())
-        if self._3DscanODMR:
+        if self._3DscanODMR and not self._lockin_map:
             s_ch = len(self._ODMRL)
 
         # stops scanning
@@ -871,6 +877,8 @@ class ConfocalLogic(GenericLogic):
             # scan the line in the scan
             if self._3Dscan:
                 line_counts = self._scan_3d_line(line)
+            elif self._lockin_map:
+                line_counts = self._scan_lockin_map_line(line)
             elif self._3DscanODMR:
                 line_counts = self._scan_3dODMR_line(line)
             else:
@@ -1127,6 +1135,49 @@ class ConfocalLogic(GenericLogic):
 
         return all_data
 
+    def _scan_lockin_map_line(self, positions):
+        """Write each pixel's spectrum to disk. Keep just the off rate in the image."""
+        odmr = self._odmr_counter
+        channels = odmr.get_odmr_channels()
+        preview = np.empty((positions.shape[1], len(channels)))
+        try:
+            if not odmr.hardware_lockin:
+                raise ValueError('Hardware lock-in was switched off during the map.')
+            if self._lockin_map_path is None:
+                directory = Path(self._save_logic.get_path_for_module('Confocal'))
+                name = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f_lockin_spectra.tsv')
+                path = directory / name
+                with path.open('x') as stream:
+                    stream.write('row\tcolumn\tx_m\ty_m\tz_m\tapd\tfrequency_Hz\ton_photons'
+                                 '\toff_photons\tchange_percent\tacquisition_Hz\tlockin_Hz'
+                                 '\tdelay_ns\tpairs_per_bin\tsweeps\n')
+                self._lockin_map_path = path
+                self.log.info('Saving lock-in spectra to %s.', path)
+            with self._lockin_map_path.open('a') as stream:
+                for col, position in enumerate(positions.T):
+                    move = np.repeat(position[:, None], 2, axis=1)
+                    if np.any(self._scanning_device.scan_line(move) == -1):
+                        raise RuntimeError('Could not reach the next lock-in pixel.')
+                    change = odmr.scan_single_line_with_wait()
+                    if change is None or change.shape != (len(odmr.odmr_plot_x), len(channels)):
+                        raise RuntimeError('ODMR did not complete this pixel.')
+                    timing = odmr.lockin_data_settings
+                    pairs = timing['pairs_per_bin'] * odmr.elapsed_sweeps
+                    off_time = len(odmr.odmr_plot_x) * pairs / (2. * timing['frequency_hz'])
+                    preview[col] = odmr.lockin_off_counts.sum(axis=1) / off_time
+                    for ch, channel in enumerate(channels):
+                        for idx, hz in enumerate(odmr.odmr_plot_x):
+                            values = (self._scan_counter, col, *position[:3], channel, hz,
+                                      odmr.lockin_on_counts[ch, idx], odmr.lockin_off_counts[ch, idx],
+                                      change[idx, ch], timing['acquisition_hz'], timing['frequency_hz'],
+                                      timing['delay_ns'], timing['pairs_per_bin'], odmr.elapsed_sweeps)
+                            stream.write('\t'.join(map(str, values)) + '\n')
+                    stream.flush()
+        except Exception:
+            self.log.exception('Lock-in map stopped on row %d.', self._scan_counter)
+            return np.array([[-1.]])
+        return preview
+
     def _maximizingZ(self, x=None, y=None):
         """ Fit input data y=y(x) with a Gaussian function and return the argument X that maximizes Y.
 
@@ -1197,6 +1248,9 @@ class ConfocalLogic(GenericLogic):
 
         parameters['Clock frequency of scanner (Hz)'] = self._clock_frequency
         parameters['Return Slowness (Steps during retrace line)'] = self.return_slowness
+        if self._lockin_map:
+            parameters['Image signal'] = 'Microwave-off photon rate (counts/s)'
+            parameters['Per-pixel lock-in spectra'] = str(self._lockin_map_path)
 
         # Prepare a figure to be saved
         figure_data = self.xy_image[:, :, 3]
@@ -1243,7 +1297,7 @@ class ConfocalLogic(GenericLogic):
         data['z position (m)'] = self.xy_image[:, :, 2].flatten()
 
         channels = self.get_scanner_count_channels()
-        if self._3DscanODMR:
+        if self._3DscanODMR and not self._lockin_map:
             channels = self._ODMRL
             parameters['ODMR image min'] = self._odmr_counter.mw_starts[0]
             parameters['ODMR image max'] = self._odmr_counter.mw_stops[0]

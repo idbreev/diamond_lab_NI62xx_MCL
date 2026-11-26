@@ -69,6 +69,10 @@ class ODMRLogic(GenericLogic):
     lines_to_average = StatusVar('lines_to_average', 0)
     _oversampling = StatusVar('oversampling', default=10)
     _lock_in_active = StatusVar('lock_in_active', default=False)
+    hardware_lockin = StatusVar('hardware_lockin', False)
+    lockin_divisor = StatusVar('lockin_divisor', 1)
+    lockin_delay_ns = StatusVar('lockin_delay_ns', 800)
+    lockin_sync_source = StatusVar('lockin_sync_source', 'marker')
     _shuffle_active = StatusVar('shuffle_active', default=True)
 
     # Internal signals
@@ -77,6 +81,7 @@ class ODMRLogic(GenericLogic):
     # Update signals, e.g. for GUI module
     sigParameterUpdated = QtCore.Signal(dict)
     sigOutputStateUpdated = QtCore.Signal(str, bool)
+    sigDelayCalibrationFinished = QtCore.Signal(bool, str)
     sigOdmrPlotsUpdated = QtCore.Signal(np.ndarray, np.ndarray, np.ndarray)
     sigOdmrFitUpdated = QtCore.Signal(np.ndarray, np.ndarray, dict, str)
     sigOdmrElapsedTimeUpdated = QtCore.Signal(float, int)
@@ -131,13 +136,11 @@ class ODMRLogic(GenericLogic):
         self._clearOdmrData = False
 
         # Initalize the ODMR data arrays (mean signal and sweep matrix)
+        self.lockin_data_settings = None
+        self.lockin_on_counts = self.lockin_off_counts = None
         self._initialize_odmr_plots()
         # Raw data array
-        self.odmr_raw_data = np.zeros(
-            [self.number_of_lines,
-             len(self._odmr_counter.get_odmr_channels()),
-             self.odmr_plot_x.size]
-        )
+        self.odmr_raw_data = np.zeros_like(self.odmr_plot_xy)
 
         # Switch off microwave and set CW frequency and power
         self.mw_off()
@@ -219,14 +222,23 @@ class ODMRLogic(GenericLogic):
             final_freq_list.extend(freqs)
             self.frequency_lists.append(freqs)
 
+        if self.lockin_data_settings is not None:
+            offset = 0
+            self.frequency_lists = []
+            for size in self._lockin_range_sizes:
+                self.frequency_lists.append(self.final_freq_list[offset:offset + size])
+                offset += size
         if type(self.final_freq_list) == list:
             self.final_freq_list = np.array(final_freq_list)
 
         self.odmr_plot_x = np.array(self.final_freq_list)
         self.odmr_plot_y = np.zeros([len(self.get_odmr_channels()), self.odmr_plot_x.size])
 
-        self.odmr_plot_xy = np.zeros(
-            [self.number_of_lines, len(self.get_odmr_channels()), self.odmr_plot_x.size])
+        rows = self.number_of_lines
+        if self.hardware_lockin:
+            # Keep the visible history under 16 MiB, independent of scan duration.
+            rows = max(1, min(rows, (16 * 1024**2) // max(1, self.odmr_plot_y.nbytes)))
+        self.odmr_plot_xy = np.zeros((rows,) + self.odmr_plot_y.shape)
 
         range_to_fit = self.range_to_fit
 
@@ -250,7 +262,7 @@ class ODMRLogic(GenericLogic):
 
         @return object: actually set trigger polarity returned from hardware
         """
-        if self._lock_in_active:
+        if self._lock_in_active and not self.hardware_lockin:
             frequency = frequency / self._oversampling
 
         if self.module_state() != 'locked':
@@ -272,6 +284,9 @@ class ODMRLogic(GenericLogic):
         """
         self.lines_to_average = int(lines_to_average)
 
+        if self.lockin_data_settings is not None:
+            # Hardware contrast always uses the total photons from all completed sweeps.
+            return self.lines_to_average
         if self.lines_to_average <= 0:
             self.odmr_plot_y = np.mean(
                 self.odmr_raw_data[:max(1, self.elapsed_sweeps), :, :],
@@ -298,7 +313,7 @@ class ODMRLogic(GenericLogic):
         @return int: actually set clock frequency
         """
         # checks if scanner is still running
-        if self.module_state() != 'locked' and isinstance(clock_frequency, (int, float)):
+        if self.module_state() != 'locked' and isinstance(clock_frequency, (int, float)) and clock_frequency >= 1:
             self.clock_frequency = int(clock_frequency)
         else:
             self.log.warning('set_clock_frequency failed. Logic is either locked or input value is '
@@ -358,6 +373,60 @@ class ODMRLogic(GenericLogic):
     def set_lock_in(self, active):
         self.lock_in = active
         return self.lock_in
+
+    def set_hardware_lockin(self, enabled, divisor, delay_ns, sync_source=None):
+        if sync_source is None:
+            sync_source = self.lockin_sync_source
+        if (self.module_state() != 'locked' and sync_source in ('marker', 'mw')
+                and 1 <= divisor <= 4096 and delay_ns >= 0):
+            self.hardware_lockin = bool(enabled)
+            self.lockin_divisor = int(divisor)
+            self.lockin_delay_ns = int(delay_ns)
+            self.lockin_sync_source = sync_source
+            if enabled and self._lock_in_active:
+                self.set_lock_in(False)
+        self.sigParameterUpdated.emit({'hardware_lockin': self.hardware_lockin,
+                                       'lockin_divisor': self.lockin_divisor,
+                                       'lockin_delay_ns': self.lockin_delay_ns,
+                                       'lockin_sync_source': self.lockin_sync_source})
+
+    @QtCore.Slot(float, int)
+    def measure_lockin_delay(self, frequency_hz, channel_index=0):
+        """Measure the response at one resonance and apply a resolved delay."""
+        if self.module_state() == 'locked' or not self.hardware_lockin:
+            self.sigDelayCalibrationFinished.emit(False, 'Enable hardware lock-in and stop the scan first.')
+            return
+        self.module_state.lock()
+        try:
+            if self._mw_device.get_status()[1]:
+                raise ValueError('Turn off the microwave output before measuring the delay.')
+            limits = self.get_hw_constraints()
+            if not limits.min_frequency <= frequency_hz <= limits.max_frequency:
+                raise ValueError('The dip frequency is outside the source range.')
+            result = self._odmr_counter.calibrate_lockin_delay(
+                frequency_hz, self.sweep_mw_power, self.clock_frequency, self.lockin_divisor,
+                self.lockin_delay_ns, self.lockin_sync_source, channel_index=channel_index)
+            delay, resolution = result['delay_ns'], result['resolution_ns']
+            if not (np.isfinite(delay) and 0 <= delay <= 1000000000 and
+                    np.isfinite(resolution) and resolution > 0):
+                raise ValueError('The measurement did not resolve a usable delay.')
+            self.lockin_delay_ns = int(round(delay))
+            text = 'Applied {} ns at {:g} MHz (resolution {:g} ns).'.format(
+                self.lockin_delay_ns, frequency_hz / 1e6, resolution)
+            if 'frequency_hz' in result:
+                text += ' Measured at {:g} Hz modulation.'.format(result['frequency_hz'])
+            self.sigParameterUpdated.emit({'lockin_delay_ns': self.lockin_delay_ns})
+            success = True
+        except Exception as error:
+            success, text = False, str(error)
+            self.log.warning('ODMR delay estimate failed: %s', error)
+        finally:
+            self.module_state.unlock()
+        try:
+            self.sigOutputStateUpdated.emit(*self._mw_device.get_status())
+        except Exception:
+            self.log.warning('Could not read the microwave output state after calibration.')
+        self.sigDelayCalibrationFinished.emit(success, text)
 
     def set_shuffle(self, active):
         self._shuffle_active = active
@@ -504,6 +573,8 @@ class ODMRLogic(GenericLogic):
         self.shuffled_list = []
         if self.mw_scanmode == MicrowaveMode.LIST:
             final_freq_list = []
+            hardware_bin_order = []
+            range_sizes = []
             used_starts = []
             used_steps = []
             used_stops = []
@@ -514,11 +585,18 @@ class ODMRLogic(GenericLogic):
                 # adjust the end frequency in order to have an integer multiple of step size
                 # The master module (i.e. GUI) will be notified about the changed end frequency
 
+                range_sizes.append(len(freq_list))
                 final_freq_list.extend(freq_list)
 
                 # Shuffle frequency list if enabled in settings:
                 if self._shuffle_active:
-                    np.random.shuffle(freq_list)
+                    if self.hardware_lockin:
+                        # Track bin identities, even when two ranges overlap.
+                        order = np.random.permutation(len(freq_list))
+                        hardware_bin_order.extend(len(hardware_bin_order) + order)
+                        freq_list = freq_list[order]
+                    else:
+                        np.random.shuffle(freq_list)
                     self.shuffled_list.extend(freq_list)
 
                 used_starts.append(mw_start)
@@ -527,7 +605,8 @@ class ODMRLogic(GenericLogic):
 
             if self._shuffle_active:
                 self.shuffled_list = np.array(self.shuffled_list)
-                self.shuffle_order = np.argsort(self.shuffled_list)
+                self.shuffle_order = np.argsort(hardware_bin_order if self.hardware_lockin
+                                               else self.shuffled_list)
                 final_freq_list = self.shuffled_list
             else:
                 final_freq_list = np.array(final_freq_list)
@@ -541,6 +620,11 @@ class ODMRLogic(GenericLogic):
                                                                             self.sweep_mw_power)
 
             self.final_freq_list = np.sort(freq_list)  # Must be sorted, since do_fit() and gui.update_plots() rely on that
+            if self.hardware_lockin:
+                self._lockin_range_sizes = range_sizes
+                self.final_freq_list = np.asarray(freq_list)
+                if self._shuffle_active:
+                    self.final_freq_list = self.final_freq_list[self.shuffle_order]
             self.mw_starts = used_starts
             self.mw_stops = used_stops
             self.mw_steps = used_steps
@@ -649,6 +733,121 @@ class ODMRLogic(GenericLogic):
         # Check with a bitwise or:
         return ret_val1 | ret_val2
 
+    def _hardware_scan(self, resume=False, blocking=False):
+        """Start or resume a scan with an external marker clock."""
+        if self.module_state() == 'locked':
+            return -1
+        if self.mw_scanmode != MicrowaveMode.LIST:
+            self.log.error('Hardware lock-in requires microwave LIST mode.')
+            self.sigOutputStateUpdated.emit('list', False)
+            return -1
+        try:
+            timing = self._odmr_counter.configure_hardware_lockin(
+                True, self.clock_frequency, self.lockin_divisor, self.lockin_delay_ns,
+                self.lockin_sync_source)
+        except Exception:
+            self.log.exception('Could not set up hardware lock-in.')
+            self.sigOutputStateUpdated.emit('list', False)
+            return -1
+
+        self.module_state.lock()
+        try:
+            if resume and (timing != self.lockin_data_settings or
+                           self._lockin_scan_spec != self._lockin_spec()):
+                raise ValueError('Scan settings have changed. Start a new lock-in scan.')
+            self.stopRequested = self._clearOdmrData = False
+            self.fc.clear_result()
+            mode, running = self.mw_sweep_on()
+            if not running or mode != 'list':
+                raise RuntimeError('Could not start the microwave list.')
+            if resume:
+                if not np.array_equal(self.odmr_plot_x, self.final_freq_list):
+                    raise ValueError('Frequency bins changed. Start a new scan.')
+            else:
+                self.lockin_data_settings = dict(timing)
+                self._lockin_scan_spec = self._lockin_spec()
+                self.fits_performed = {}
+                self.elapsed_time = 0.0
+                self.elapsed_sweeps = 0
+                self._initialize_odmr_plots()
+                self.odmr_raw_data = self.odmr_plot_xy
+                self.odmr_raw_data.fill(np.nan)
+                self.odmr_plot_y.fill(np.nan)
+                self.lockin_on_counts = np.zeros(self.odmr_plot_y.shape, dtype=np.uint64)
+                self.lockin_off_counts = np.zeros_like(self.lockin_on_counts)
+            self.fc.set_units(['Hz', '%'])
+            self._startTime = time.time() - self.elapsed_time
+            self.sigOdmrElapsedTimeUpdated.emit(self.elapsed_time, self.elapsed_sweeps)
+            if not blocking:
+                self.sigNextLine.emit()
+                return 0
+            while not self.stopRequested:
+                if not self._hardware_sweep():
+                    return -1
+            return 0
+        except Exception:
+            self.log.exception('Hardware lock-in scan stopped.')
+            self._finish_hardware_scan()
+            return -1
+        finally:
+            if blocking and self.module_state() == 'locked':
+                self._finish_hardware_scan()
+
+    def _lockin_spec(self):
+        return (tuple(self.mw_starts), tuple(self.mw_stops), tuple(self.mw_steps),
+                self.sweep_mw_power)
+
+    def _finish_hardware_scan(self):
+        try:
+            self.mw_off()
+        finally:
+            try:
+                self._odmr_counter.configure_hardware_lockin(
+                    False, self.clock_frequency, self.lockin_divisor, self.lockin_delay_ns)
+            finally:
+                self.module_state.unlock()
+                self.sigOutputStateUpdated.emit('list', False)
+
+    def _hardware_sweep(self):
+        """Publish only full sweeps. Sum counts before taking a ratio."""
+        try:
+            if self._start_odmr_counter() < 0:
+                raise RuntimeError('Could not arm the lock-in counter.')
+            self.reset_sweep()
+            failed, percent = self._odmr_counter.count_odmr(length=self.odmr_plot_x.size)
+            if failed:
+                return False
+            on, off = self._odmr_counter.last_lockin_counts
+            if self._shuffle_active:
+                on, off, percent = (a[:, self.shuffle_order] for a in (on, off, percent))
+            if self._clearOdmrData:
+                self.lockin_on_counts.fill(0)
+                self.lockin_off_counts.fill(0)
+                self.odmr_raw_data.fill(np.nan)
+                self._startTime = time.time()
+                self.elapsed_sweeps = 0
+                self._clearOdmrData = False
+            self.lockin_on_counts += on
+            self.lockin_off_counts += off
+            difference = self.lockin_on_counts.astype(float) - self.lockin_off_counts
+            self.odmr_plot_y = np.divide(100 * difference, self.lockin_off_counts,
+                                         out=np.full(difference.shape, np.nan),
+                                         where=self.lockin_off_counts != 0)
+            self.odmr_raw_data[1:] = self.odmr_raw_data[:-1]
+            self.odmr_raw_data[0] = percent
+            self.elapsed_sweeps += 1
+            self.elapsed_time = time.time() - self._startTime
+            self.stopRequested = self.elapsed_time >= self.run_time
+            self.sigOdmrElapsedTimeUpdated.emit(self.elapsed_time, self.elapsed_sweeps)
+            self.sigOdmrPlotsUpdated.emit(self.odmr_plot_x, self.odmr_plot_y,
+                                          self.odmr_raw_data)
+            return True
+        except Exception:
+            self.log.exception('Could not read a complete lock-in sweep.')
+            return False
+        finally:
+            self._stop_odmr_counter()
+
     def start_odmr_scan(self):
         """ Starting an ODMR scan.
 
@@ -659,6 +858,11 @@ class ODMRLogic(GenericLogic):
                 self.log.error('Can not start ODMR scan. Logic is already locked.')
                 return -1
 
+            if self.hardware_lockin:
+                return self._hardware_scan()
+            self.lockin_data_settings = None
+            self.lockin_on_counts = self.lockin_off_counts = None
+            self.fc.set_units(['Hz', 'c/s'])
             self.set_trigger(self.mw_trigger_pol, self.clock_frequency)
 
             self.module_state.lock()
@@ -704,6 +908,12 @@ class ODMRLogic(GenericLogic):
                 self.log.error('Can not start ODMR scan. Logic is already locked.')
                 return -1
 
+            if self.hardware_lockin:
+                return self._hardware_scan(resume=True)
+            if self.lockin_data_settings is not None:
+                self.log.error('Start a new scan after changing the detection mode.')
+                self.sigOutputStateUpdated.emit('list', False)
+                return -1
             self.set_trigger(self.mw_trigger_pol, self.clock_frequency)
 
             self.module_state.lock()
@@ -751,6 +961,13 @@ class ODMRLogic(GenericLogic):
         with self.threadlock:
             # If the odmr measurement is not running do nothing
             if self.module_state() != 'locked':
+                return
+
+            if self.hardware_lockin:
+                if self.stopRequested or not self._hardware_sweep():
+                    self._finish_hardware_scan()
+                else:
+                    self.sigNextLine.emit()
                 return
 
             # Stop measurement if stop has been requested
@@ -864,7 +1081,11 @@ class ODMRLogic(GenericLogic):
         Execute the currently configured fit on the measurement data. Optionally on passed data
         """
         if (x_data is None) or (y_data is None):
-            if fit_range >= 0:
+            if self.lockin_data_settings is not None and fit_range >= 0:
+                start = sum(map(len, self.frequency_lists[:fit_range]))
+                x_data = self.frequency_lists[fit_range]
+                y_data = self.odmr_plot_y[channel_index, start:start + len(x_data)]
+            elif fit_range >= 0:
                 x_data = self.frequency_lists[fit_range]
                 x_data_full_length = np.zeros(len(self.final_freq_list))
                 # how to insert the data at the right position?
@@ -875,6 +1096,12 @@ class ODMRLogic(GenericLogic):
             else:
                 x_data = self.final_freq_list
                 y_data = self.odmr_plot_y[channel_index]
+        if self.lockin_data_settings is not None:
+            finite = np.isfinite(y_data)
+            x_data, y_data = np.asarray(x_data)[finite], np.asarray(y_data)[finite]
+            if not len(x_data):
+                self.log.warning('Fit skipped. No lock-in bin has a valid reference count.')
+                return
         if fit_function is not None and isinstance(fit_function, str):
             if fit_function in self.get_fit_functions():
                 self.fc.set_current_fit(fit_function)
@@ -916,7 +1143,9 @@ class ODMRLogic(GenericLogic):
                 filelabel_raw = 'ODMR_data_ch{0}_raw'.format(nch)
 
             data_raw = OrderedDict()
-            data_raw['count data (counts/s)'] = self.odmr_raw_data[:self.elapsed_sweeps, nch, :]
+            hardware = self.lockin_data_settings is not None
+            raw_label = 'Recent sweep change (%)' if hardware else 'count data (counts/s)'
+            data_raw[raw_label] = self.odmr_raw_data[:self.elapsed_sweeps, nch, :]
             parameters = OrderedDict()
             parameters['Microwave CW Power (dBm)'] = self.cw_mw_power
             parameters['Microwave Sweep Power (dBm)'] = self.sweep_mw_power
@@ -927,6 +1156,13 @@ class ODMRLogic(GenericLogic):
             parameters['Step sizes (Hz)'] = self.mw_steps
             parameters['Clock Frequencies (Hz)'] = self.clock_frequency
             parameters['Channel'] = '{0}: {1}'.format(nch, channel)
+            if hardware:
+                parameters.update(self.lockin_data_settings)
+                parameters['Clock Frequencies (Hz)'] = self.lockin_data_settings.get('acquisition_hz', self.clock_frequency)
+                parameters['Start Frequencies (Hz)'] = [bins[0] for bins in self.frequency_lists]
+                parameters['Stop Frequencies (Hz)'] = [bins[-1] for bins in self.frequency_lists]
+                parameters['Step sizes (Hz)'] = [bins[1] - bins[0] if len(bins) > 1 else 0 for bins in self.frequency_lists]
+                parameters['Retained sweep rows (newest first)'] = min(self.elapsed_sweeps, len(self.odmr_raw_data))
             self._save_logic.save_data(data_raw,
                                        filepath=filepath,
                                        parameters=parameters,
@@ -949,7 +1185,13 @@ class ODMRLogic(GenericLogic):
 
                 num_points = len(frequency_arr)
                 data_end_ind = data_start_ind + num_points
-                data['count data (counts/s)'] = self.odmr_plot_y[nch][data_start_ind:data_end_ind]
+                span = slice(data_start_ind, data_end_ind)
+                if hardware:
+                    data['MW on (photons)'] = self.lockin_on_counts[nch, span]
+                    data['MW off (photons)'] = self.lockin_off_counts[nch, span]
+                    data['Change (%)'] = self.odmr_plot_y[nch, span]
+                else:
+                    data['count data (counts/s)'] = self.odmr_plot_y[nch, span]
                 data_start_ind += num_points
 
                 parameters = OrderedDict()
@@ -959,8 +1201,11 @@ class ODMRLogic(GenericLogic):
                 parameters['Number of frequency sweeps (#)'] = self.elapsed_sweeps
                 parameters['Start Frequency (Hz)'] = frequency_arr[0]
                 parameters['Stop Frequency (Hz)'] = frequency_arr[-1]
-                parameters['Step size (Hz)'] = frequency_arr[1] - frequency_arr[0]
-                parameters['Clock Frequencies (Hz)'] = self.clock_frequency
+                parameters['Step size (Hz)'] = frequency_arr[1] - frequency_arr[0] if len(frequency_arr) > 1 else 0
+                if hardware:
+                    parameters.update(self.lockin_data_settings)
+                parameters['Clock Frequencies (Hz)'] = (self.lockin_data_settings.get('acquisition_hz', self.clock_frequency)
+                                                        if hardware else self.clock_frequency)
                 parameters['Channel'] = '{0}: {1}'.format(nch, channel)
                 parameters['frequency range'] = str(ii)
 
@@ -979,7 +1224,7 @@ class ODMRLogic(GenericLogic):
                                            filepath=filepath,
                                            parameters=parameters,
                                            filelabel=filelabel,
-                                           fmt='%.6e',
+                                           fmt=['%.12g', '%d', '%d', '%.10g'] if hardware else '%.6e',
                                            delimiter='\t',
                                            timestamp=timestamp,
                                            plotfig=fig)
@@ -1013,14 +1258,15 @@ class ODMRLogic(GenericLogic):
         count_data = self.odmr_plot_y[channel_number][ind_start:ind_end]
         fit_freq_vals = self.frequency_lists[freq_range]
         if key in self.fits_performed:
-            fit_count_vals = self.fits_performed[key][2].eval()
+            fit_freq_vals, fit_count_vals = self.fits_performed[key][:2]
         else:
             fit_count_vals = 0.0
         matrix_data = self.select_odmr_matrix_data(self.odmr_plot_xy, channel_number, freq_range)
 
         # If no colorbar range was given, take full range of data
         if cbar_range is None:
-            cbar_range = np.array([np.min(matrix_data), np.max(matrix_data)])
+            finite = matrix_data[np.isfinite(matrix_data)]
+            cbar_range = np.array([np.min(finite), np.max(finite)] if finite.size else [0, 1])
         else:
             cbar_range = np.array(cbar_range)
 
@@ -1028,7 +1274,7 @@ class ODMRLogic(GenericLogic):
         prefix_index = 0
 
         # Rescale counts data with SI prefix
-        while np.max(count_data) > 1000:
+        while self.lockin_data_settings is None and np.max(count_data) > 1000:
             count_data = count_data / 1000
             fit_count_vals = fit_count_vals / 1000
             prefix_index = prefix_index + 1
@@ -1048,7 +1294,7 @@ class ODMRLogic(GenericLogic):
         # Rescale matrix counts data with SI prefix
         prefix_index = 0
 
-        while np.max(matrix_data) > 1000:
+        while self.lockin_data_settings is None and np.max(matrix_data) > 1000:
             matrix_data = matrix_data / 1000
             cbar_range = cbar_range / 1000
             prefix_index = prefix_index + 1
@@ -1067,7 +1313,8 @@ class ODMRLogic(GenericLogic):
         if hasattr(fit_count_vals, '__len__'):
             ax_mean.plot(fit_freq_vals, fit_count_vals, marker='None')
 
-        ax_mean.set_ylabel('Fluorescence (' + counts_prefix + 'c/s)')
+        ax_mean.set_ylabel('Change (%)' if self.lockin_data_settings is not None
+                           else 'Fluorescence (' + counts_prefix + 'c/s)')
         ax_mean.set_xlim(np.min(freq_data), np.max(freq_data))
 
         matrixplot = ax_matrix.imshow(
@@ -1079,7 +1326,7 @@ class ODMRLogic(GenericLogic):
             extent=[np.min(freq_data),
                     np.max(freq_data),
                     0,
-                    self.number_of_lines
+                    matrix_data.shape[0]
                     ],
             aspect='auto',
             interpolation='nearest')
@@ -1095,7 +1342,8 @@ class ODMRLogic(GenericLogic):
 
         # Draw colorbar
         cbar = fig.colorbar(matrixplot, cax=cbar_ax)
-        cbar.set_label('Fluorescence (' + cbar_prefix + 'c/s)')
+        cbar.set_label('Change (%)' if self.lockin_data_settings is not None
+                       else 'Fluorescence (' + cbar_prefix + 'c/s)')
 
         # remove ticks from colorbar for cleaner image
         cbar.ax.tick_params(which=u'both', length=0)
@@ -1127,6 +1375,9 @@ class ODMRLogic(GenericLogic):
         return fig
 
     def select_odmr_matrix_data(self, odmr_matrix, nch, freq_range):
+        if self.lockin_data_settings is not None:
+            start = sum(map(len, self.frequency_lists[:freq_range]))
+            return odmr_matrix[:, nch, start:start + len(self.frequency_lists[freq_range])]
         odmr_matrix_dp = odmr_matrix[:, nch]
         x_data = self.frequency_lists[freq_range]
         x_data_full_length = np.zeros(len(self.final_freq_list))
@@ -1160,11 +1411,8 @@ class ODMRLogic(GenericLogic):
         self.set_runtime(runtime)
 
         # start the scan
-        self.start_odmr_scan()
-
-        # wait until the scan has started
-        while self.module_state() != 'locked':
-            time.sleep(1)
+        if self.start_odmr_scan() < 0:
+            return tuple()
         # wait until the scan has finished
         while self.module_state() == 'locked':
             time.sleep(1)
@@ -1186,6 +1434,10 @@ class ODMRLogic(GenericLogic):
         """Start an ODMR scan, wait for it to complete, and return the counts."""
         i = self.start_odmr_scan_for3d()
         print("Проверка start_odmr_scan(): ", i)
+        if self.hardware_lockin:
+            if i != 0:
+                return None
+            return self.odmr_plot_y.T.copy()
         self._wait_for_odmr_completion()
         line_counts = self.odmr_raw_data[0, :, :]
         i = self.stop_odmr_scan()
@@ -1230,6 +1482,11 @@ class ODMRLogic(GenericLogic):
                 self.log.error('Can not start ODMR scan. Logic is already locked.')
                 return -1
 
+            if self.hardware_lockin:
+                return self._hardware_scan(blocking=True)
+            self.lockin_data_settings = None
+            self.lockin_on_counts = self.lockin_off_counts = None
+            self.fc.set_units(['Hz', 'c/s'])
             self.set_trigger(self.mw_trigger_pol, self.clock_frequency)
 
             self.module_state.lock()

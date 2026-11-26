@@ -22,6 +22,7 @@ top-level directory of this distribution and at <https://github.com/Ulm-IQO/qudi
 
 import numpy as np
 import re
+import time
 
 import PyDAQmx as daq
 
@@ -129,6 +130,11 @@ class NationalInstrumentsXSeries(Base, SlowCounterInterface, ConfocalScannerInte
         """
         # the tasks used on that hardware device:
         self._counter_daq_tasks = list()
+        self._lockin_tasks = []
+        self._lockin_clock_task = None
+        self._lockin_marker_count = 0
+        self._lockin_marker_rate = 0.0
+        self._lockin_marker_terminal = None
         self._counter_analog_daq_task = None
         self._clock_daq_task = None
         self._scanner_clock_daq_task = None
@@ -170,6 +176,7 @@ class NationalInstrumentsXSeries(Base, SlowCounterInterface, ConfocalScannerInte
     def on_deactivate(self):
         """ Shut down the NI card.
         """
+        self.lockin_close()
         self._stop_analog_output()
         # clear the task
         try:
@@ -504,6 +511,125 @@ class NationalInstrumentsXSeries(Base, SlowCounterInterface, ConfocalScannerInte
         ch = self._counter_channels[:]
         ch.extend(self._counter_ai_channels)
         return ch
+
+    def lockin_arm(self, n_markers, marker_rate_hz, marker_terminal=None, shared_timing=None):
+        """Count APD edges continuously and latch each total on a rising marker."""
+        if self._lockin_tasks:
+            raise RuntimeError('Close the previous NI lock-in task before arming again.')
+        if not 2 <= n_markers <= 65536 or int(n_markers) != n_markers:
+            raise ValueError('A lock-in block must contain 2 to 65536 markers.')
+        if not np.isfinite(marker_rate_hz) or marker_rate_hz <= 0:
+            raise ValueError('The NI external marker clock rate must be positive.')
+        if (not self._counter_channels or self._counter_ai_channels or
+                len(self._photon_sources) < len(self._counter_channels)):
+            raise ValueError('Lock-in needs a photon input for each counter and no analog count channels.')
+
+        self._lockin_marker_count = int(n_markers)
+        self._lockin_marker_rate = float(marker_rate_hz)
+        self._lockin_marker_terminal = marker_terminal or self._gate_in_channel
+        latch_clock = self._lockin_marker_terminal
+        photon_edge = (daq.DAQmx_Val_Rising if self._counting_edge_rising
+                       else daq.DAQmx_Val_Falling)
+        try:
+            if shared_timing is not None:
+                clock = self._clock_channel
+                device = clock.strip('/').split('/')[0]
+                timebase = '/{}/100MHzTimebase'.format(device)
+                ticks = int(round(1e8 / shared_timing.acquisition_hz))
+                delay = int(round(shared_timing.delay_ns / 10.))
+                if ((n_markers - 1) % (2 * shared_timing.samples_per_half) or
+                        ticks < 4 or not 2 <= delay < ticks - 2):
+                    raise ValueError('Invalid NI shared-clock period, delay, or train length.')
+                task = daq.TaskHandle()
+                daq.DAQmxCreateTask('', daq.byref(task))
+                self._lockin_clock_task = task
+                daq.DAQmxCreateCOPulseChanTicks(task, clock, '', timebase,
+                                                daq.DAQmx_Val_Low, delay, ticks - 2, 2)
+                # The regenerated clock remains on the board. PFI9 is input only.
+                daq.DAQmxSetCOPulseTerm(task, clock, '')
+                daq.DAQmxCfgImplicitTiming(task, daq.DAQmx_Val_FiniteSamps,
+                                           2 * shared_timing.samples_per_half)
+                daq.DAQmxCfgDigEdgeStartTrig(task, latch_clock, daq.DAQmx_Val_Rising)
+                daq.DAQmxSetStartTrigRetriggerable(task, True)
+                daq.DAQmxSetCOEnableInitialDelayOnRetrigger(task, clock, True)
+                latch_clock = clock + 'InternalOutput'
+            for counter, source in zip(self._counter_channels, self._photon_sources):
+                task = daq.TaskHandle()
+                daq.DAQmxCreateTask('', daq.byref(task))
+                self._lockin_tasks.append(task)
+                daq.DAQmxCreateCICountEdgesChan(task, counter, '', photon_edge, 0,
+                                               daq.DAQmx_Val_CountUp)
+                daq.DAQmxSetCICountEdgesTerm(task, counter, source)
+                daq.DAQmxCfgSampClkTiming(task, latch_clock,
+                                         marker_rate_hz, daq.DAQmx_Val_Rising,
+                                         daq.DAQmx_Val_FiniteSamps, self._lockin_marker_count)
+            # Arm every channel before the caller starts the PulseBlaster.
+            for task in self._lockin_tasks:
+                daq.DAQmxStartTask(task)
+            if shared_timing is not None:
+                daq.DAQmxStartTask(self._lockin_clock_task)
+        except Exception:
+            self.lockin_close()
+            raise
+
+    def lockin_read(self, n_markers, timeout_s):
+        """Return cumulative uint32 counts, including the initial marker, for all APDs."""
+        if not self._lockin_tasks or n_markers != self._lockin_marker_count:
+            raise ValueError('NI lock-in read must match the armed block.')
+        if not np.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError('A finite, positive NI lock-in timeout is required.')
+        counts = np.empty((len(self._lockin_tasks), self._lockin_marker_count), dtype=np.uint32)
+        deadline = time.monotonic() + timeout_s
+
+        def read_into(task, dest, timeout, offset):
+            received = daq.int32()
+            try:
+                daq.DAQmxReadCounterU32(task, dest.size, timeout, dest, dest.size,
+                                       daq.byref(received), None)
+                if received.value == dest.size:
+                    return
+                raise IOError('DAQmx returned a short read.')
+            except Exception as error:
+                message = ('NI lock-in read failed on {} after {} of {} marker edges. '
+                           'Check the PulseBlaster marker output, cable and NI input. {}'
+                           .format(self._lockin_marker_terminal, offset + received.value,
+                                   n_markers, error))
+                self.log.warning(message)
+                raise RuntimeError(message) from error
+
+        # Read about a quarter second per chunk. A train that stops mid-block
+        # should warn promptly without waiting for the whole block's timeout.
+        rate = self._lockin_marker_rate
+        chunk_size = max(1, int(rate * 0.25))
+        first_timeout = min(1.0 + 2.0 / rate, timeout_s)
+        read_into(self._lockin_tasks[0], counts[0, :1], first_timeout, 0)
+        for index, task in enumerate(self._lockin_tasks):
+            offset = 1 if index == 0 else 0
+            while offset < n_markers:
+                end = min(n_markers, offset + chunk_size)
+                remaining = max(0.0, deadline - time.monotonic())
+                chunk_timeout = 1.0 + (end - offset + 2) / rate
+                read_into(task, counts[index, offset:end], min(remaining, chunk_timeout), offset)
+                offset = end
+        return counts
+
+    def lockin_close(self):
+        """Clear only the counter tasks owned by the lock-in."""
+        if self._lockin_clock_task is not None:
+            try:
+                daq.DAQmxClearTask(self._lockin_clock_task)
+            except Exception:
+                self.log.exception('Could not clear the NI clock for the shared MW trigger.')
+            self._lockin_clock_task = None
+        while self._lockin_tasks:
+            task = self._lockin_tasks.pop()
+            try:
+                daq.DAQmxClearTask(task)
+            except Exception:
+                self.log.exception('Could not clear an NI lock-in counter task.')
+        self._lockin_marker_count = 0
+        self._lockin_marker_rate = 0.0
+        self._lockin_marker_terminal = None
 
     def get_counter(self, samples=None):
         """ Returns the current counts per second of the counter.
@@ -920,6 +1046,7 @@ class NationalInstrumentsXSeries(Base, SlowCounterInterface, ConfocalScannerInte
         my_counter_channels = counter_channels if counter_channels else self._scanner_counter_channels
         my_photon_sources = sources if sources else self._photon_sources
         self._my_scanner_clock_channel = clock_channel if clock_channel else self._scanner_clock_channel
+        self._active_scanner_counter_channels = tuple(my_counter_channels)
 
         if scanner_ao_channels is not None:
             self._scanner_ao_channels = scanner_ao_channels
@@ -1352,6 +1479,12 @@ class NationalInstrumentsXSeries(Base, SlowCounterInterface, ConfocalScannerInte
 
                 # stop the counter task
                 daq.DAQmxStopTask(task)
+
+                # A map uses the same physical counters for the next ODMR point.
+                # Keep the stopped scanner task and let DAQmx reserve it again
+                # on the next scan line. Never release a task from a live scan.
+                if self._active_scanner_counter_channels[i] in self._counter_channels:
+                    daq.DAQmxTaskControl(task, daq.DAQmx_Val_Task_Unreserve)
 
             # Analog channels
             if self._scanner_ai_channels:

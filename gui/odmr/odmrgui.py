@@ -30,6 +30,8 @@ from gui.guiutils import ColorBar
 from gui.colordefs import ColorScaleInferno
 from gui.colordefs import QudiPalettePale as palette
 from gui.fitsettings import FitSettingsDialog, FitSettingsComboBox
+from hardware.spincore.odmr_timing import MAX_SAMPLES_PER_HALF, select_lockin_divisor
+from gui.odmr.lockin_controls import LockinControls
 from qtpy import QtCore
 from qtpy import QtCore, QtWidgets, uic
 from qtwidgets.scientific_spinbox import ScienDSpinBox
@@ -87,6 +89,8 @@ class ODMRGui(GUIBase):
     sigClockFreqChanged = QtCore.Signal(float)
     sigOversamplingChanged = QtCore.Signal(int)
     sigLockInChanged = QtCore.Signal(bool)
+    sigHardwareLockInChanged = QtCore.Signal(bool, int, int, str)
+    sigMeasureDelay = QtCore.Signal(float, int)
     sigShuffleChanged = QtCore.Signal(bool)
     sigFitChanged = QtCore.Signal(str)
     sigNumberOfLinesChanged = QtCore.Signal(int)
@@ -243,6 +247,14 @@ class ODMRGui(GUIBase):
         # (QWidget * widget, int row, int column, Qt::Alignment alignment = Qt::Alignment())
 
         self._mw.dockWidgetContents_3_grid_layout.addWidget(groupBox, 7, 1, 1, 5)
+        self._lockin_panel = LockinControls(self._mw.dockWidgetContents_3)
+        self._mw.dockWidgetContents_3_grid_layout.addWidget(self._lockin_panel, 8, 0, 1, 8)
+        self._lockin_panel.resonance.setRange(constraints.min_frequency / 1e6,
+                                              constraints.max_frequency / 1e6)
+        self._lockin_panel.resonance.setValue(self._odmr_logic.cw_mw_frequency / 1e6)
+        self._lockin_panel.settingsChanged.connect(self.sigHardwareLockInChanged.emit)
+        self._lockin_panel.calibrate.connect(self._start_delay_measurement)
+        self._measuring_delay = False
 
         # Add save file tag input box
         self._mw.save_tag_LineEdit = QtWidgets.QLineEdit(self._mw)
@@ -333,6 +345,11 @@ class ODMRGui(GUIBase):
         self._sd.clock_frequency_DoubleSpinBox.setValue(self._odmr_logic.clock_frequency)
         self._sd.oversampling_SpinBox.setValue(self._odmr_logic.oversampling)
         self._sd.lock_in_CheckBox.setChecked(self._odmr_logic.lock_in)
+        self._restore_hardware_settings()
+        self._sd.clock_frequency_DoubleSpinBox.valueChanged.connect(self._snap_lockin_rate)
+        self._sd.lockin_frequency_DoubleSpinBox.editingFinished.connect(self._snap_lockin_rate)
+        self._sd.hardware_lockin_CheckBox.toggled.connect(self._hardware_mode_toggled)
+        self._sd.lock_in_CheckBox.toggled.connect(self._software_mode_toggled)
         self._sd.shuffle_freq_CheckBox.setChecked(self._odmr_logic._shuffle_active)
 
         # fit settings
@@ -388,6 +405,11 @@ class ODMRGui(GUIBase):
                                          QtCore.Qt.QueuedConnection)
         self.sigOversamplingChanged.connect(self._odmr_logic.set_oversampling, QtCore.Qt.QueuedConnection)
         self.sigLockInChanged.connect(self._odmr_logic.set_lock_in, QtCore.Qt.QueuedConnection)
+        self.sigHardwareLockInChanged.connect(self._odmr_logic.set_hardware_lockin,
+                                              QtCore.Qt.QueuedConnection)
+        self.sigMeasureDelay.connect(self._odmr_logic.measure_lockin_delay, QtCore.Qt.QueuedConnection)
+        self._odmr_logic.sigDelayCalibrationFinished.connect(self._delay_finished,
+                                                             QtCore.Qt.QueuedConnection)
         self.sigShuffleChanged.connect(self._odmr_logic.set_shuffle, QtCore.Qt.QueuedConnection)
         self.sigSaveMeasurement.connect(self._odmr_logic.save_odmr_data, QtCore.Qt.QueuedConnection)
         self.sigAverageLinesChanged.connect(self._odmr_logic.set_average_length,
@@ -440,6 +462,9 @@ class ODMRGui(GUIBase):
         self.sigMwSweepParamsChanged.disconnect()
         self.sigRuntimeChanged.disconnect()
         self.sigNumberOfLinesChanged.disconnect()
+        self.sigHardwareLockInChanged.disconnect()
+        self.sigMeasureDelay.disconnect()
+        self._odmr_logic.sigDelayCalibrationFinished.disconnect(self._delay_finished)
         self.sigClockFreqChanged.disconnect()
         self.sigOversamplingChanged.disconnect()
         self.sigLockInChanged.disconnect()
@@ -682,6 +707,9 @@ class ODMRGui(GUIBase):
             self._sd.clock_frequency_DoubleSpinBox.setEnabled(False)
             self._sd.oversampling_SpinBox.setEnabled(False)
             self._sd.lock_in_CheckBox.setEnabled(False)
+            self._lockin_panel.setEnabled(False)
+            self._sd.hardware_lockin_CheckBox.setEnabled(False)
+            self._hardware_mode_toggled(self._sd.hardware_lockin_CheckBox.isChecked())
             self._sd.shuffle_freq_CheckBox.setEnabled(False)
             self.sigStartOdmrScan.emit()
         else:
@@ -709,6 +737,9 @@ class ODMRGui(GUIBase):
             self._sd.clock_frequency_DoubleSpinBox.setEnabled(False)
             self._sd.oversampling_SpinBox.setEnabled(False)
             self._sd.lock_in_CheckBox.setEnabled(False)
+            self._lockin_panel.setEnabled(False)
+            self._sd.hardware_lockin_CheckBox.setEnabled(False)
+            self._hardware_mode_toggled(self._sd.hardware_lockin_CheckBox.isChecked())
             self._sd.shuffle_freq_CheckBox.setEnabled(False)
             self.sigContinueOdmrScan.emit()
         else:
@@ -739,6 +770,7 @@ class ODMRGui(GUIBase):
         @param str mw_mode: is the microwave output active?
         @param bool is_running: is the microwave output active?
         """
+        self._lockin_panel.setEnabled(not is_running)
         # Block signals from firing
         self._mw.action_run_stop.blockSignals(True)
         self._mw.action_resume_odmr.blockSignals(True)
@@ -764,6 +796,9 @@ class ODMRGui(GUIBase):
                 self._sd.clock_frequency_DoubleSpinBox.setEnabled(False)
                 self._sd.oversampling_SpinBox.setEnabled(False)
                 self._sd.lock_in_CheckBox.setEnabled(False)
+                self._lockin_panel.setEnabled(False)
+                self._sd.hardware_lockin_CheckBox.setEnabled(False)
+                self._hardware_mode_toggled(self._sd.hardware_lockin_CheckBox.isChecked())
                 self._sd.shuffle_freq_CheckBox.setEnabled(False)
                 self._mw.action_run_stop.setChecked(True)
                 self._mw.action_resume_odmr.setChecked(True)
@@ -783,6 +818,8 @@ class ODMRGui(GUIBase):
                 self._sd.clock_frequency_DoubleSpinBox.setEnabled(True)
                 self._sd.oversampling_SpinBox.setEnabled(True)
                 self._sd.lock_in_CheckBox.setEnabled(True)
+                self._sd.hardware_lockin_CheckBox.setEnabled(True)
+                self._hardware_mode_toggled(self._sd.hardware_lockin_CheckBox.isChecked())
                 self._sd.shuffle_freq_CheckBox.setEnabled(True)
                 self._mw.action_run_stop.setChecked(False)
                 self._mw.action_resume_odmr.setChecked(False)
@@ -808,6 +845,8 @@ class ODMRGui(GUIBase):
             self._sd.clock_frequency_DoubleSpinBox.setEnabled(True)
             self._sd.oversampling_SpinBox.setEnabled(True)
             self._sd.lock_in_CheckBox.setEnabled(True)
+            self._sd.hardware_lockin_CheckBox.setEnabled(True)
+            self._hardware_mode_toggled(self._sd.hardware_lockin_CheckBox.isChecked())
             self._sd.shuffle_freq_CheckBox.setEnabled(True)
             self._mw.action_run_stop.setChecked(False)
             self._mw.action_resume_odmr.setChecked(False)
@@ -826,22 +865,26 @@ class ODMRGui(GUIBase):
 
     def update_plots(self, odmr_data_x, odmr_data_y, odmr_matrix):
         """ Refresh the plot widgets with new data. """
+        hardware = self._odmr_logic.lockin_data_settings is not None
+        self._mw.average_level_SpinBox.setEnabled(not hardware)
+        label = 'Change' if hardware else 'Fluorescence'
+        unit = '%' if hardware else 'counts/s'
+        self._mw.odmr_PlotWidget.setLabel('left', label, units=unit)
+        self._mw.odmr_cb_PlotWidget.setLabel('right', label, units=unit)
         # Update mean signal plot
         self.odmr_image.setData(odmr_data_x, odmr_data_y[self.display_channel])
         # Update raw data matrix plot
         cb_range = self.get_matrix_cb_range()
         self.update_colorbar(cb_range)
         matrix_range = self._mw.odmr_control_DockWidget.matrix_range_SpinBox.value()
-        start = self._odmr_logic.mw_starts[matrix_range]
-        step = self._odmr_logic.mw_steps[matrix_range]
-        stop = self._odmr_logic.mw_stops[matrix_range]
-        selected_odmr_data_x = np.arange(start, stop, step)
+        selected_odmr_data_x = self._odmr_logic.frequency_lists[matrix_range]
+        step = selected_odmr_data_x[1] - selected_odmr_data_x[0] if len(selected_odmr_data_x) > 1 else 1
 
         self.odmr_matrix_image.setRect(
             QtCore.QRectF(
                 selected_odmr_data_x[0],
                 0,
-                np.abs(selected_odmr_data_x[-1] - selected_odmr_data_x[0]),
+                max(abs(step), np.abs(selected_odmr_data_x[-1] - selected_odmr_data_x[0])),
                 odmr_matrix.shape[0])
         )
 
@@ -893,12 +936,15 @@ class ODMRGui(GUIBase):
 
         # If "Manual" is checked or the image is empty (all zeros), then take manual cb range.
         # Otherwise, calculate cb range from percentiles.
-        if self._mw.odmr_cb_manual_RadioButton.isChecked() or np.count_nonzero(matrix_image) < 1:
+        finite = matrix_image[np.isfinite(matrix_image)]
+        if self._odmr_logic.lockin_data_settings is None:
+            finite = finite[finite != 0]
+        if self._mw.odmr_cb_manual_RadioButton.isChecked() or not finite.size:
             cb_min = self._mw.odmr_cb_min_DoubleSpinBox.value()
             cb_max = self._mw.odmr_cb_max_DoubleSpinBox.value()
         else:
             # Exclude any zeros (which are typically due to unfinished scan)
-            matrix_image_nonzero = matrix_image[np.nonzero(matrix_image)]
+            matrix_image_nonzero = finite
 
             # Read centile range
             low_centile = self._mw.odmr_cb_low_percentile_DoubleSpinBox.value()
@@ -920,6 +966,50 @@ class ODMRGui(GUIBase):
         self._mw.elapsed_sweeps_DisplayWidget.display(scanned_lines)
         return
 
+    def _snap_lockin_rate(self, *args):
+        acquisition = self._sd.clock_frequency_DoubleSpinBox.value()
+        field = self._sd.lockin_frequency_DoubleSpinBox
+        requested = max(acquisition / (2 * MAX_SAMPLES_PER_HALF), field.value())
+        k = select_lockin_divisor(acquisition, requested)
+        field.setRange(acquisition / (2 * MAX_SAMPLES_PER_HALF), acquisition / 2)
+        field.setValue(acquisition / (2 * k))
+        return k
+
+    def _hardware_mode_toggled(self, active):
+        if active:
+            self._sd.lock_in_CheckBox.setChecked(False)
+        enabled = active and self._sd.hardware_lockin_CheckBox.isEnabled()
+        self._sd.lockin_frequency_DoubleSpinBox.setEnabled(enabled)
+        self._sd.lockin_delay_SpinBox.setEnabled(enabled)
+
+    def _software_mode_toggled(self, active):
+        if active:
+            self._sd.hardware_lockin_CheckBox.setChecked(False)
+
+    def _restore_hardware_settings(self):
+        self._sd.hardware_lockin_CheckBox.setChecked(self._odmr_logic.hardware_lockin)
+        acquisition = self._sd.clock_frequency_DoubleSpinBox.value()
+        self._sd.lockin_frequency_DoubleSpinBox.setRange(acquisition / (2 * MAX_SAMPLES_PER_HALF), acquisition / 2)
+        self._sd.lockin_frequency_DoubleSpinBox.setValue(acquisition / (2 * self._odmr_logic.lockin_divisor))
+        self._sd.lockin_delay_SpinBox.setValue(self._odmr_logic.lockin_delay_ns)
+        self._hardware_mode_toggled(self._odmr_logic.hardware_lockin)
+        self._lockin_panel.restore(self._odmr_logic.hardware_lockin, self._odmr_logic.clock_frequency,
+                                   self._odmr_logic.lockin_divisor, self._odmr_logic.lockin_delay_ns,
+                                   self._odmr_logic.lockin_sync_source)
+
+    def _start_delay_measurement(self, frequency_hz):
+        if self._measuring_delay:
+            return
+        self._measuring_delay = True
+        self._lockin_panel.show_result('Measuring the ODMR response…')
+        self._mw.setEnabled(False)
+        self.sigMeasureDelay.emit(frequency_hz, self._mw.odmr_channel_ComboBox.currentIndex())
+
+    def _delay_finished(self, success, message):
+        self._measuring_delay = False
+        self._mw.setEnabled(True)
+        self._lockin_panel.show_result(message if success else 'Delay kept. ' + message)
+
     def update_settings(self):
         """ Write the new settings from the gui to the file. """
         number_of_lines = self._sd.matrix_lines_SpinBox.value()
@@ -931,6 +1021,9 @@ class ODMRGui(GUIBase):
         self.sigLockInChanged.emit(lock_in)
         self.sigShuffleChanged.emit(shuffle)
         self.sigClockFreqChanged.emit(clock_frequency)
+        self.sigHardwareLockInChanged.emit(self._sd.hardware_lockin_CheckBox.isChecked(),
+                                          self._snap_lockin_rate(), self._sd.lockin_delay_SpinBox.value(),
+                                          self._odmr_logic.lockin_sync_source)
         self.sigNumberOfLinesChanged.emit(number_of_lines)
         return
 
@@ -941,6 +1034,7 @@ class ODMRGui(GUIBase):
         self._sd.oversampling_SpinBox.setValue(self._odmr_logic.oversampling)
         self._sd.lock_in_CheckBox.setChecked(self._odmr_logic.lock_in)
         self._sd.shuffle_freq_CheckBox.setChecked(self._odmr_logic._shuffle_active)
+        self._restore_hardware_settings()
         return
 
     def do_fit(self):
@@ -1048,6 +1142,9 @@ class ODMRGui(GUIBase):
             self._sd.clock_frequency_DoubleSpinBox.blockSignals(True)
             self._sd.clock_frequency_DoubleSpinBox.setValue(param)
             self._sd.clock_frequency_DoubleSpinBox.blockSignals(False)
+
+        if set(param_dict).intersection(('hardware_lockin', 'clock_frequency', 'lockin_delay_ns')):
+            self._restore_hardware_settings()
 
         param = param_dict.get('oversampling')
         if param is not None:
