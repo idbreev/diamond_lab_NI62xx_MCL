@@ -76,6 +76,7 @@ class OptimizerLogic(GenericLogic):
 
         self.stopRequested = False
         self._full_stop = False
+        self._one_shot = False
         self.is_crosshair = True
 
         # Keep track of who called the refocus
@@ -230,12 +231,20 @@ class OptimizerLogic(GenericLogic):
 
         scanner_status = self.start_scanner()
         if scanner_status < 0:
+            self._one_shot = False
             self.sigRefocusFinished.emit(
                 self._caller_tag,
                 [self.optim_pos_x, self.optim_pos_y, self.optim_pos_z, 0])
             return
         self.sigRefocusStarted.emit(tag)
         self._sigDoNextOptimizationStep.emit()
+
+    @QtCore.Slot(object, str)
+    def start_refocus_once(self, initial_pos=None, caller_tag='unknown'):
+        """Run one optimizer cycle without the legacy ten-minute repeat loop."""
+        self._one_shot = True
+        self.start_refocus(initial_pos=initial_pos, caller_tag=caller_tag,
+                           tag='logic')
 
     def stop_refocus(self):
         """Stops refocus."""
@@ -496,6 +505,15 @@ class OptimizerLogic(GenericLogic):
 
     def finish_refocus(self):
         """ Finishes up and releases hardware after the optimizer scans."""
+        # For an interleaved pulsed measurement, leave the scanner physically
+        # at the fitted maximum before releasing it.  ConfocalGui normally does
+        # this after receiving sigRefocusFinished, but the pulsed caller has no
+        # GUI wrapper.
+        if self._one_shot:
+            status = self._move_to_start_pos(
+                [self.optim_pos_x, self.optim_pos_y, self.optim_pos_z])
+            if status < 0:
+                self.log.error('Unable to move scanner to optimized position.')
         self.kill_scanner()
 
         self.log.info(
@@ -513,6 +531,10 @@ class OptimizerLogic(GenericLogic):
         self.sigRefocusFinished.emit(
             self._caller_tag,
             [self.optim_pos_x, self.optim_pos_y, self.optim_pos_z, 0])
+
+        if self._one_shot:
+            self._one_shot = False
+            return
 
         # Function called by "Stop scan" button - don't loop optimization
         if self._full_stop:

@@ -19,6 +19,7 @@ Copyright (c) the Qudi Developers. See the COPYRIGHT.txt file at the
 top-level directory of this distribution and at <https://github.com/Ulm-IQO/qudi/>
 """
 
+import os
 import ctypes
 import numpy as np
 import time
@@ -126,8 +127,14 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
         self._dll = ctypes.cdll.LoadLibrary('phlib64')
 
         # Just some default values:
-        self._bin_width_ns = 3000
-        self._record_length_ns = 100 *1e9
+        self._bin_width_s = 3e-9
+        self._record_length_s = 100.0
+
+        # Fast-counter (histogram mode) state
+        self.meas_run = False
+        self._number_of_gates = 0
+        self._num_bins = 1
+        self.data_trace = np.zeros(1, dtype=np.int64)
 
         self._photon_source2 = None #for compatibility reasons with second APD
         self._count_channel = 1
@@ -176,7 +183,7 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
 
         maindir = get_main_dir()
 
-        filename = os.path.join(maindir, 'hardware', 'PicoQuant', 'errorcodes.h')
+        filename = os.path.join(maindir, 'hardware', 'picoquant', 'errorcodes.h')
         try:
             with open(filename) as f:
                 content = f.readlines()
@@ -360,11 +367,16 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
     def get_base_resolution(self):
         """ Retrieve the base resolution of the device.
 
-        @return double: the base resolution of the device
+        @return double: the base resolution of the device in ps
         """
-
+        # PHLib v3.0 signature: PH_GetBaseResolution(devidx, double* resolution,
+        # int* binsteps). BOTH output pointers must be passed - omitting binsteps
+        # makes the DLL write through a garbage pointer -> heap corruption/crash.
         res = ctypes.c_double()
-        self.check(self._dll.PH_GetBaseResolution(self._deviceID, ctypes.byref(res)))
+        binsteps = ctypes.c_int()
+        self.check(self._dll.PH_GetBaseResolution(self._deviceID,
+                                                  ctypes.byref(res),
+                                                  ctypes.byref(binsteps)))
         return res.value
 
     def calibrate(self):
@@ -583,8 +595,11 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
 
         """
         chcount = np.zeros((self.HISTCHAN,), dtype=np.uint32)
-        # buf.ctypes.data is the reference to the array in the memory.
-        self.check(self._dll.PH_GetHistogram(self._deviceID, chcount.ctypes.data, block))
+        # Pass the array as a proper pointer. A bare '.ctypes.data' is a Python
+        # int (the 64-bit address) which ctypes truncates to a C int -> overflow.
+        self.check(self._dll.PH_GetHistogram(self._deviceID,
+                                             chcount.ctypes.data_as(ctypes.c_void_p),
+                                             block))
         if xdata:
             xbuf = np.arange(self.HISTCHAN) * self.get_resolution() / 1000
             return xbuf, chcount
@@ -739,7 +754,8 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
 
         actual_num_counts = ctypes.c_int32()
 
-        self.check(self._dll.PH_ReadFiFo(self._deviceID, buffer.ctypes.data,
+        self.check(self._dll.PH_ReadFiFo(self._deviceID,
+                                         buffer.ctypes.data_as(ctypes.c_void_p),
                                          num_counts, ctypes.byref(actual_num_counts)))
 
 
@@ -1010,17 +1026,25 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
         return ['Ctr0']
 
     def get_constraints(self):
-        """ Get hardware limits of NI device.
+        """ Retrieve the hardware constraints for the fast counter.
 
-        @return SlowCounterConstraints: constraints class for slow counter
+        @return dict: fast counter constraints. The key 'hardware_binwidth_list'
+                      holds the achievable bin widths in seconds.
 
-        FIXME: ask hardware for limits when module is loaded
+        This device is used as a FastCounter in the pulsed toolchain, so
+        get_constraints returns the fast-counter dict (the pulsed logic indexes
+        it by 'hardware_binwidth_list'). The bin width is the PicoHarp base
+        resolution (4 ps) multiplied by a power-of-two binning factor
+        (binning codes 0..7).
+
+        (The SlowCounterInterface is also implemented by this class but is not
+        used in this configuration; if slow-counting is needed later, a separate
+        SlowCounterConstraints must be provided via the interface overloading
+        mechanism in core.interface.)
         """
-        constraints = SlowCounterConstraints()
-        constraints.max_detectors = 1
-        constraints.min_count_frequency = 1e-3
-        constraints.max_count_frequency = 10e9
-        conetraints.counting_mode = [CountingMode.CONTINUOUS]
+        base_res = 4e-12  # s, PicoHarp 300 base resolution
+        constraints = dict()
+        constraints['hardware_binwidth_list'] = [base_res * (2 ** i) for i in range(8)]
         return constraints
 
     def get_counter(self, samples=None):
@@ -1057,29 +1081,66 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
 
     #FIXME: The interface connection to the fast counter must be established!
 
-    def configure(self, bin_width_ns, record_length_ns, number_of_gates = 0):
+    def configure(self, bin_width_s, record_length_s, number_of_gates=0):
         """
         Configuration of the fast counter.
-        bin_width_ns: Length of a single time bin in the time trace histogram
-                      in nanoseconds.
-        record_length_ns: Total length of the timetrace/each single gate in
-                          nanoseconds.
-        number_of_gates: Number of gates in the pulse sequence. Ignore for
-                         ungated counter.
+
+        @param float bin_width_s: Length of a single time bin in the time trace
+                                  histogram in seconds.
+        @param float record_length_s: Total length of the timetrace/each single
+                                      gate in seconds.
+        @param int number_of_gates: Number of gates in the pulse sequence.
+                                    Ignore for ungated counter.
+
+        @return tuple(bin_width_s, record_length_s, number_of_gates): the actually
+                set values, as required by the FastCounterInterface.
         """
-        #        self.initialize(mode=3)
-        self._bin_width_ns = bin_width_ns
-        self._record_length_ns = record_length_ns
         self._number_of_gates = number_of_gates
 
-        #FIXME: actualle only an unsigned array will be needed. Change that later.
-        #        self.data_trace = np.zeros(number_of_gates, dtype=np.int64 )
-        self.data_trace = [0]*number_of_gates
-        self.count = 0
+        # The device is put into HISTOGRAM mode (and calibrated) once in
+        # on_activate; we must NOT call PH_Initialize again here, because a
+        # re-initialise leaves the device un-calibrated (which crashes later
+        # DLL calls). In histogram mode the PicoHarp accumulates the time trace
+        # (photons on CH1 relative to the sync on CH0) in hardware, so we only
+        # read out the finished histogram - no per-photon (T2) processing.
 
-        self.result = []
-        self.initialize(2)
-        return
+        # The sync (our d_ch3 trigger) is a low rate (once per sweep) -> no divider.
+        self.set_sync_div(1)
+        # Discriminator for the sync input (CH0). These levels are a starting
+        # point for a TTL trigger and may need tuning against the real signal.
+        self.set_input_CFD(0, 100, 10)
+
+        # Pick the binning code whose resolution is closest to the requested bin
+        # width: resolution = base_resolution * 2**binning (binning 0..7).
+        base_res_s = self.get_base_resolution() * 1e-12
+        binning = int(round(np.log2(max(bin_width_s, base_res_s) / base_res_s)))
+        binning = min(max(binning, 0), self.BINSTEPSMAX - 1)
+        self.set_binning(binning)
+        # do not stop when a bin fills up; keep accumulating (32-bit bins).
+        # stopcount must be <= HISTCHAN-1 (65535); it is ignored when stop=0.
+        self.set_stop_overflow(0, self.HISTCHAN - 1)
+
+        # actual bin width reported by the device (ps -> s)
+        self._bin_width_s = self.get_resolution() * 1e-12
+
+        # histogram-mode span is limited to HISTCHAN bins
+        max_span_s = self.HISTCHAN * self._bin_width_s
+        if record_length_s > max_span_s:
+            self.log.warning(
+                'PicoHarp histogram mode spans at most {0:.2f} us at {1:.0f} ps '
+                'binning, but {2:.2f} us was requested. The trace will be '
+                'truncated - shorten the pulse sequence (< {0:.2f} us) or use a '
+                'coarser bin width.'.format(max_span_s * 1e6,
+                                            self._bin_width_s * 1e12,
+                                            record_length_s * 1e6))
+            record_length_s = max_span_s
+        self._record_length_s = record_length_s
+
+        self._num_bins = int(np.rint(record_length_s / self._bin_width_s))
+        self._num_bins = min(max(self._num_bins, 1), self.HISTCHAN)
+
+        self.data_trace = np.zeros(self._num_bins, dtype=np.int64)
+        return self._bin_width_s, self._record_length_s, self._number_of_gates
 
     def get_status(self):
         """
@@ -1093,28 +1154,22 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
         """
         if not self.connected_to_device:
             return -1
-        else:
-            returnvalue = self._get_status()
-            if returnvalue == 0:
-                return 2
-            else:
-                return 1
-
+        return 2 if self.meas_run else 1
 
     def pause_measure(self):
         """
-        Pauses the current measurement if the fast counter is in running state.
+        Pauses the current measurement, keeping the accumulated histogram.
         """
-
-        self.stop_measure()
+        if self.meas_run:
+            self.stop_device()
         self.meas_run = False
 
     def continue_measure(self):
         """
-        Continues the current measurement if the fast counter is in pause state.
+        Continues accumulating into the existing histogram.
         """
         self.meas_run = True
-        self.start(self._record_length_ns/1e6)
+        self.start(self.ACQTMAX)
 
     def is_gated(self):
         """
@@ -1127,8 +1182,7 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
         """
         returns the width of a single timebin in the timetrace in seconds
         """
-        #FIXME: Must be implemented
-        return 2e-9
+        return self._bin_width_s
 
     def get_data_trace(self):
         """
@@ -1142,8 +1196,11 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
             returnarray[gate_index, timebin_index]
         """
 
+        # xdata=False -> get_histogram returns just the counts array
+        histogram = self.get_histogram(block=0, xdata=False)
+        self.data_trace = histogram[0:self._num_bins].astype(np.int64)
         info_dict = {'elapsed_sweeps': None,
-                     'elapsed_time': None}  # TODO : implement that according to hardware capabilities
+                     'elapsed_time': self.get_elepased_meas_time() / 1e3}
         return self.data_trace, info_dict
 
     # =========================================================================
@@ -1153,20 +1210,25 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
 
     def start_measure(self):
         """
-        Starts the fast counter.
+        Clears the histogram and starts accumulating (histogram mode).
         """
-        self.lock()
-
+        if self.module_state() != 'locked':
+            self.module_state.lock()
         self.meas_run = True
-
-        # start the device:
-        self.start(int(self._record_length_ns/1e6))
-
-        self.sigReadoutPicoharp.emit()
+        self.clear_hist_memory()
+        # Run until stopped: the histogram is read on demand via get_data_trace
+        # and acquisition is halted in stop_measure(). ACQTMAX ~ 10 hours.
+        self.start(self.ACQTMAX)
 
     def stop_measure(self):
-        """ By setting the Flag, the measurement should stop.  """
+        """ Stops acquisition and releases the module lock. """
+        # Only issue PH_StopMeas if a measurement is actually running; calling
+        # it otherwise (e.g. during activation) is unnecessary and unsafe.
+        if self.meas_run:
+            self.stop_device()
         self.meas_run = False
+        if self.module_state() == 'locked':
+            self.module_state.unlock()
 
 
     def get_fresh_data_loop(self):
@@ -1181,7 +1243,7 @@ class PicoHarp300(Base, SlowCounterInterface, FastCounterInterface):
 
         if not self.meas_run:
             with self.threadlock:
-                self.unlock()
+                self.module_state.unlock()
                 self.stop_device()
                 return
 

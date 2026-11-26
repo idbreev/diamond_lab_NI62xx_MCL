@@ -20,12 +20,13 @@ Copyright (c) the Qudi Developers. See the COPYRIGHT.txt file at the
 top-level directory of this distribution and at <https://github.com/Ulm-IQO/qudi/>
 """
 
+import os
 import ctypes
+import ctypes.util
 import platform
 import numpy as np
 from collections import OrderedDict
 
-from interface.switch_interface import SwitchInterface
 from interface.pulser_interface import PulserInterface
 from interface.pulser_interface import PulserConstraints
 
@@ -35,7 +36,7 @@ from core.util.mutex import Mutex
 from core.util.network import netobtain
 
 
-class PulseBlasterESRPRO(Base, SwitchInterface, PulserInterface):
+class PulseBlasterESRPRO(Base, PulserInterface):
     """ Hardware class to control the PulseBlasterESR-PRO card from SpinCore.
 
     This file is compatible with the PCI version SP18A of the PulseBlasterESR.
@@ -102,6 +103,16 @@ class PulseBlasterESRPRO(Base, SwitchInterface, PulserInterface):
     """
 
     _library_path = ConfigOption('library_path', default='', missing='info')
+
+    # Directories that must be on the Windows DLL search path so that
+    # dependencies of spinapi64.dll can be resolved. Since Python 3.8 dependent
+    # DLLs are no longer loaded from PATH, and spinapi64.dll depends on the FTDI
+    # driver 'ftd2xx64.dll', which ships only inside the SpinCore drivers
+    # folder. Override in the config if SpinCore is installed elsewhere.
+    _dependency_dirs = ConfigOption(
+        'dependency_dirs',
+        default=[r'C:\Program Files\SpinCore\SpinAPI\drivers\usb\d2xx\amd64'],
+        missing='nothing')
 
     # The clock freqency which is necessary for the board.
     _clock_freq = ConfigOption('clock_frequency', default=500e6, missing='warn')
@@ -258,7 +269,40 @@ class PulseBlasterESRPRO(Base, SwitchInterface, PulserInterface):
                            'from SpinCore.')
             return -1
 
-        self._lib = ctypes.cdll.LoadLibrary(lib_path)
+        # spinapi64.dll depends on the FTDI driver 'ftd2xx64.dll', which ships
+        # only inside the SpinCore drivers folder and is not on the default DLL
+        # search path. Make the configured dependency dirs findable. The
+        # mechanism differs by Python version:
+        #   * Python 3.6/3.7 search PATH for dependencies -> prepend to PATH.
+        #   * Python 3.8+ ignore PATH -> use os.add_dll_directory() and load
+        #     with LOAD_LIBRARY_SEARCH_DEFAULT_DIRS so those dirs are searched.
+        # Qudi currently runs on Python 3.6, so the PATH branch is the active
+        # one; the 3.8+ branch keeps this forward-compatible.
+        use_add_dll_dir = hasattr(os, 'add_dll_directory')
+        if platform.system() == 'Windows':
+            for dep_dir in self._dependency_dirs:
+                if os.path.isdir(dep_dir):
+                    os.environ['PATH'] = dep_dir + os.pathsep + os.environ.get('PATH', '')
+                    if use_add_dll_dir:
+                        os.add_dll_directory(dep_dir)
+                    self.log.debug('Added DLL search dir: {0}'.format(dep_dir))
+                else:
+                    self.log.warning('Configured PulseBlaster dependency dir '
+                                     'does not exist: {0}'.format(dep_dir))
+
+        try:
+            if platform.system() == 'Windows' and use_add_dll_dir:
+                # LOAD_LIBRARY_SEARCH_DEFAULT_DIRS so add_dll_directory() dirs
+                # are searched for dependencies (Python 3.8+ only).
+                self._lib = ctypes.CDLL(lib_path, winmode=0x00001000)
+            else:
+                self._lib = ctypes.cdll.LoadLibrary(lib_path)
+        except OSError as err:
+            self.log.error('Could not load the SpinCore library "{0}". A '
+                           'dependency (e.g. the FTDI driver ftd2xx64.dll) may '
+                           'be missing from the DLL search path. Original '
+                           'error:\n{1}'.format(lib_path, err))
+            return -1
         self.log.debug('SpinCore library loaded from: {0}'.format(lib_path))
         self.open_connection()
 
@@ -1088,6 +1132,23 @@ class PulseBlasterESRPRO(Base, SwitchInterface, PulserInterface):
             self.start()
 
         return retval
+
+    def constant_output(self, active_channels=[]):
+        """ Output a constant (DC) state on the given digital channels.
+
+        @param list active_channels: channel indices (starting at 0) to hold
+                                     HIGH. An empty list sets all channels low.
+
+        @return int: 0 on success.
+
+        This mirrors the Swabian Pulse Streamer 'constant_output' API so that
+        the same higher level logic/GUI can drive the PulseBlaster. On the
+        PulseBlaster it is realised as a single looping instruction, i.e. a
+        continuous DC output on the selected channels ("idle DC"). A running
+        pulse sequence overrides this state.
+        """
+        self.activate_channels(ch_list=list(active_channels), immediate_start=True)
+        return 0
 
     # =========================================================================
     # Below the Switch interface implementation.

@@ -48,6 +48,25 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+    def _append_readout(self, block, laser_element, delay_element, waiting_element=None):
+        """Append one explicitly synchronized PicoHarp readout to ``block``.
+
+        Keeping the sync pulse in the editable measurement block makes its
+        timing visible and gives every point/alternate shot its own histogram
+        origin.  The sync is deliberately immediately before the laser pulse.
+        """
+        if self.sync_channel:
+            block.append(self._get_sync_element())
+        block.append(laser_element)
+        block.append(delay_element)
+        if waiting_element is not None:
+            block.append(waiting_element)
+
+    def _get_mw_off_element(self, mw_element):
+        """Return a timing-identical idle replacement for an MW element."""
+        return self._get_idle_element(length=mw_element.init_length_s,
+                                      increment=mw_element.increment_s)
+
     ################################################################################################
     #                             Generation methods for waveforms                                 #
     ################################################################################################
@@ -156,7 +175,7 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         created_ensembles.append(block_ensemble)
         return created_blocks, created_ensembles, created_sequences
 
-    def generate_rabi(self, name='rabi', tau_start=10.0e-9, tau_step=10.0e-9, num_of_points=50):
+    def generate_rabi(self, name='rabi', tau_start=20.0e-9, tau_step=20.0e-9, num_of_points=50):
         """
 
         """
@@ -182,17 +201,12 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         # Create block and append to created_blocks list
         rabi_block = PulseBlock(name=name)
         rabi_block.append(mw_element)
-        rabi_block.append(laser_element)
-        rabi_block.append(delay_element)
-        rabi_block.append(waiting_element)
+        self._append_readout(rabi_block, laser_element, delay_element, waiting_element)
         created_blocks.append(rabi_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((rabi_block.name, num_of_points - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         block_ensemble.measurement_information['alternating'] = False
@@ -236,17 +250,13 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               freq=mw_freq,
                                               phase=0)
             pulsedodmr_block.append(mw_element)
-            pulsedodmr_block.append(laser_element)
-            pulsedodmr_block.append(delay_element)
-            pulsedodmr_block.append(waiting_element)
+            self._append_readout(pulsedodmr_block, laser_element, delay_element,
+                                 waiting_element)
         created_blocks.append(pulsedodmr_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((pulsedodmr_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         block_ensemble.measurement_information['alternating'] = False
@@ -285,19 +295,7 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               amp=self.microwave_amplitude,
                                               freq=self.microwave_frequency,
                                               phase=0)
-        # Use a 180 deg phase shiftet pulse as 3pihalf pulse if microwave channel is analog
-        if self.microwave_channel.startswith('a'):
-            pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=180)
-        else:
-            pi3half_element = self._get_mw_element(length=3 * self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=0)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
         tau_element = self._get_idle_element(length=tau_start, increment=tau_step)
 
         # Create block and append to created_blocks list
@@ -305,24 +303,18 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         ramsey_block.append(pihalf_element)
         ramsey_block.append(tau_element)
         ramsey_block.append(pihalf_element)
-        ramsey_block.append(laser_element)
-        ramsey_block.append(delay_element)
-        ramsey_block.append(waiting_element)
+        self._append_readout(ramsey_block, laser_element, delay_element, waiting_element)
         if alternating:
-            ramsey_block.append(pihalf_element)
+            # Timing-identical reference shot with the MW gate held low.
+            ramsey_block.append(pihalf_off_element)
             ramsey_block.append(tau_element)
-            ramsey_block.append(pi3half_element)
-            ramsey_block.append(laser_element)
-            ramsey_block.append(delay_element)
-            ramsey_block.append(waiting_element)
+            ramsey_block.append(pihalf_off_element)
+            self._append_readout(ramsey_block, laser_element, delay_element, waiting_element)
         created_blocks.append(ramsey_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((ramsey_block.name, num_of_points - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = 2 * num_of_points if alternating else num_of_points
@@ -364,19 +356,7 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               freq=self.microwave_frequency,
                                               phase=0)
 
-        if alternating:
-            if self.microwave_channel.startswith('a'):
-                pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
-                                                       increment=0,
-                                                       amp=self.microwave_amplitude,
-                                                       freq=self.microwave_frequency,
-                                                       phase=180)
-            else:
-                pi3half_element = self._get_mw_element(length=3 * self.rabi_period / 4,
-                                                       increment=0,
-                                                       amp=self.microwave_amplitude,
-                                                       freq=self.microwave_frequency,
-                                                       phase=0)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
 
         # Create block and append to created_blocks list
         ramsey_block = PulseBlock(name=name)
@@ -384,28 +364,21 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
             tau_element = self._get_idle_element(length=tau, increment=0)
             ramsey_block.append(pihalf_element)
             ramsey_block.append(tau_element)
-            ramsey_block.append(tau_element)
             ramsey_block.append(pihalf_element)
-            ramsey_block.append(laser_element)
-            ramsey_block.append(delay_element)
-            ramsey_block.append(waiting_element)
+            self._append_readout(ramsey_block, laser_element, delay_element, waiting_element)
 
             if alternating:
-                ramsey_block.append(pihalf_element)
+                ramsey_block.append(pihalf_off_element)
                 ramsey_block.append(tau_element)
-                ramsey_block.append(pi3half_element)
-                ramsey_block.append(laser_element)
-                ramsey_block.append(delay_element)
-                ramsey_block.append(waiting_element)
+                ramsey_block.append(pihalf_off_element)
+                self._append_readout(ramsey_block, laser_element, delay_element,
+                                     waiting_element)
 
         created_blocks.append(ramsey_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((ramsey_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = 2 * len(tau_array) if alternating else len(tau_array)
@@ -449,19 +422,8 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                           amp=self.microwave_amplitude,
                                           freq=self.microwave_frequency,
                                           phase=0)
-        # Use a 180 deg phase shiftet pulse as 3pihalf pulse if microwave channel is analog
-        if self.microwave_channel.startswith('a'):
-            pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=180)
-        else:
-            pi3half_element = self._get_mw_element(length=3 * self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=0)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
+        pi_off_element = self._get_mw_off_element(pi_element)
         tau_element = self._get_idle_element(length=tau_start, increment=tau_step)
 
         # Create block and append to created_blocks list
@@ -471,26 +433,19 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         hahn_block.append(pi_element)
         hahn_block.append(tau_element)
         hahn_block.append(pihalf_element)
-        hahn_block.append(laser_element)
-        hahn_block.append(delay_element)
-        hahn_block.append(waiting_element)
+        self._append_readout(hahn_block, laser_element, delay_element, waiting_element)
         if alternating:
-            hahn_block.append(pihalf_element)
+            hahn_block.append(pihalf_off_element)
             hahn_block.append(tau_element)
-            hahn_block.append(pi_element)
+            hahn_block.append(pi_off_element)
             hahn_block.append(tau_element)
-            hahn_block.append(pi3half_element)
-            hahn_block.append(laser_element)
-            hahn_block.append(delay_element)
-            hahn_block.append(waiting_element)
+            hahn_block.append(pihalf_off_element)
+            self._append_readout(hahn_block, laser_element, delay_element, waiting_element)
         created_blocks.append(hahn_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((hahn_block.name, num_of_points - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = 2 * num_of_points if alternating else num_of_points
@@ -539,19 +494,8 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                           amp=self.microwave_amplitude,
                                           freq=self.microwave_frequency,
                                           phase=0)
-        # Use a 180 deg phase shiftet pulse as 3pihalf pulse if microwave channel is analog
-        if self.microwave_channel.startswith('a'):
-            pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=180)
-        else:
-            pi3half_element = self._get_mw_element(length=3 * self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=0)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
+        pi_off_element = self._get_mw_off_element(pi_element)
 
         # Create block and append to created_blocks list
         hahn_block = PulseBlock(name=name)
@@ -562,26 +506,20 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
             hahn_block.append(pi_element)
             hahn_block.append(tau_element)
             hahn_block.append(pihalf_element)
-            hahn_block.append(laser_element)
-            hahn_block.append(delay_element)
-            hahn_block.append(waiting_element)
+            self._append_readout(hahn_block, laser_element, delay_element, waiting_element)
             if alternating:
-                hahn_block.append(pihalf_element)
+                hahn_block.append(pihalf_off_element)
                 hahn_block.append(tau_element)
-                hahn_block.append(pi_element)
+                hahn_block.append(pi_off_element)
                 hahn_block.append(tau_element)
-                hahn_block.append(pi3half_element)
-                hahn_block.append(laser_element)
-                hahn_block.append(delay_element)
-                hahn_block.append(waiting_element)
+                hahn_block.append(pihalf_off_element)
+                self._append_readout(hahn_block, laser_element, delay_element,
+                                     waiting_element)
         created_blocks.append(hahn_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((hahn_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = 2 * num_of_points if alternating else num_of_points
@@ -599,8 +537,12 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
 
     def generate_t1(self, name='T1', tau_start=1.0e-6, tau_step=1.0e-6,
                     num_of_points=50, alternating=False):
-        """
+        """Generate a cyclic T1 template for point-by-point acquisition.
 
+        In the recommended non-alternating form, each previous readout laser
+        initializes the next shot.  The editable order is therefore dark tau,
+        explicit PicoHarp sync, readout/initialization laser, laser delay and
+        recovery wait.
         """
         created_blocks = list()
         created_ensembles = list()
@@ -621,27 +563,27 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               amp=self.microwave_amplitude,
                                               freq=self.microwave_frequency,
                                               phase=0)
+            pi_off_element = self._get_mw_off_element(pi_element)
 
         tau_element = self._get_idle_element(length=tau_start, increment=tau_step)
         t1_block = PulseBlock(name=name)
-        t1_block.append(tau_element)
-        t1_block.append(laser_element)
-        t1_block.append(delay_element)
-        t1_block.append(waiting_element)
         if alternating:
+            # Signal: population inversion before the dark interval.
             t1_block.append(pi_element)
             t1_block.append(tau_element)
-            t1_block.append(laser_element)
-            t1_block.append(delay_element)
-            t1_block.append(waiting_element)
+            self._append_readout(t1_block, laser_element, delay_element, waiting_element)
+            # Reference: exactly the same timing with the MW gate held low.
+            t1_block.append(pi_off_element)
+            t1_block.append(tau_element)
+            self._append_readout(t1_block, laser_element, delay_element, waiting_element)
+        else:
+            t1_block.append(tau_element)
+            self._append_readout(t1_block, laser_element, delay_element, waiting_element)
         created_blocks.append(t1_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((t1_block.name, num_of_points - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = 2 * num_of_points if alternating else num_of_points
@@ -685,27 +627,25 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               amp=self.microwave_amplitude,
                                               freq=self.microwave_frequency,
                                               phase=0)
+            pi_off_element = self._get_mw_off_element(pi_element)
         t1_block = PulseBlock(name=name)
         for tau in tau_array:
             tau_element = self._get_idle_element(length=tau, increment=0.0)
-            t1_block.append(tau_element)
-            t1_block.append(laser_element)
-            t1_block.append(delay_element)
-            t1_block.append(waiting_element)
             if alternating:
                 t1_block.append(pi_element)
                 t1_block.append(tau_element)
-                t1_block.append(laser_element)
-                t1_block.append(delay_element)
-                t1_block.append(waiting_element)
+                self._append_readout(t1_block, laser_element, delay_element, waiting_element)
+                t1_block.append(pi_off_element)
+                t1_block.append(tau_element)
+                self._append_readout(t1_block, laser_element, delay_element, waiting_element)
+            else:
+                t1_block.append(tau_element)
+                self._append_readout(t1_block, laser_element, delay_element, waiting_element)
         created_blocks.append(t1_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((t1_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = 2 * num_of_points if alternating else num_of_points
@@ -742,19 +682,7 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               amp=self.microwave_amplitude,
                                               freq=self.microwave_frequency,
                                               phase=0)
-        # Use a 180 deg phase shiftet pulse as 3pihalf pulse if microwave channel is analog
-        if self.microwave_channel.startswith('a'):
-            pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=180)
-        else:
-            pi3half_element = self._get_mw_element(length=3 * self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=0)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
 
         # Create block and append to created_blocks list
         hhamp_block = PulseBlock(name=name)
@@ -767,24 +695,17 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
             hhamp_block.append(pihalf_element)
             hhamp_block.append(sl_element)
             hhamp_block.append(pihalf_element)
-            hhamp_block.append(laser_element)
-            hhamp_block.append(delay_element)
-            hhamp_block.append(waiting_element)
+            self._append_readout(hhamp_block, laser_element, delay_element, waiting_element)
 
-            hhamp_block.append(pi3half_element)
-            hhamp_block.append(sl_element)
-            hhamp_block.append(pihalf_element)
-            hhamp_block.append(laser_element)
-            hhamp_block.append(delay_element)
-            hhamp_block.append(waiting_element)
+            hhamp_block.append(pihalf_off_element)
+            hhamp_block.append(self._get_mw_off_element(sl_element))
+            hhamp_block.append(pihalf_off_element)
+            self._append_readout(hhamp_block, laser_element, delay_element, waiting_element)
         created_blocks.append(hhamp_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((hhamp_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         block_ensemble.measurement_information['alternating'] = True
@@ -821,48 +742,30 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               amp=self.microwave_amplitude,
                                               freq=self.microwave_frequency,
                                               phase=0)
-        # Use a 180 deg phase shiftet pulse as 3pihalf pulse if microwave channel is analog
-        if self.microwave_channel.startswith('a'):
-            pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=180)
-        else:
-            pi3half_element = self._get_mw_element(length=3 * self.rabi_period / 4,
-                                                   increment=0,
-                                                   amp=self.microwave_amplitude,
-                                                   freq=self.microwave_frequency,
-                                                   phase=0)
         sl_element = self._get_mw_element(length=tau_start,
                                           increment=tau_step,
                                           amp=spinlock_amp,
                                           freq=self.microwave_frequency,
                                           phase=90)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
+        sl_off_element = self._get_mw_off_element(sl_element)
 
         # Create block and append to created_blocks list
         hhtau_block = PulseBlock(name=name)
         hhtau_block.append(pihalf_element)
         hhtau_block.append(sl_element)
         hhtau_block.append(pihalf_element)
-        hhtau_block.append(laser_element)
-        hhtau_block.append(delay_element)
-        hhtau_block.append(waiting_element)
+        self._append_readout(hhtau_block, laser_element, delay_element, waiting_element)
 
-        hhtau_block.append(pi3half_element)
-        hhtau_block.append(sl_element)
-        hhtau_block.append(pihalf_element)
-        hhtau_block.append(laser_element)
-        hhtau_block.append(delay_element)
-        hhtau_block.append(waiting_element)
+        hhtau_block.append(pihalf_off_element)
+        hhtau_block.append(sl_off_element)
+        hhtau_block.append(pihalf_off_element)
+        self._append_readout(hhtau_block, laser_element, delay_element, waiting_element)
         created_blocks.append(hhtau_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((hhtau_block.name, num_of_points - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         block_ensemble.measurement_information['alternating'] = True
@@ -899,7 +802,6 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                               amp=self.microwave_amplitude,
                                               freq=self.microwave_frequency,
                                               phase=0)
-        # Use a 180 deg phase shiftet pulse as 3pihalf pulse if microwave channel is analog
         if self.microwave_channel.startswith('a'):
             pi3half_element = self._get_mw_element(length=self.rabi_period / 4,
                                                    increment=0,
@@ -923,9 +825,7 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         up_block.append(pihalf_element)
         up_block.append(sl_element)
         up_block.append(pihalf_element)
-        up_block.append(laser_element)
-        up_block.append(delay_element)
-        up_block.append(waiting_element)
+        self._append_readout(up_block, laser_element, delay_element, waiting_element)
         created_blocks.append(up_block)
 
         # Create block for "down"-polarization and append to created_blocks list
@@ -933,18 +833,13 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         down_block.append(pi3half_element)
         down_block.append(sl_element)
         down_block.append(pi3half_element)
-        down_block.append(laser_element)
-        down_block.append(delay_element)
-        down_block.append(waiting_element)
+        self._append_readout(down_block, laser_element, delay_element, waiting_element)
         created_blocks.append(down_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((up_block.name, polarization_steps - 1))
         block_ensemble.append((down_block.name, polarization_steps - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         block_ensemble.measurement_information['alternating'] = False
@@ -1006,6 +901,9 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                            amp=self.microwave_amplitude,
                                            freq=self.microwave_frequency,
                                            phase=90)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
+        pix_off_element = self._get_mw_off_element(pix_element)
+        piy_off_element = self._get_mw_off_element(piy_element)
         tauhalf_element = self._get_idle_element(length=real_start_tau / 2, increment=tau_step / 2)
         tau_element = self._get_idle_element(length=real_start_tau, increment=tau_step)
 
@@ -1033,43 +931,36 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                 xy8_block.append(tau_element)
         xy8_block.append(tauhalf_element)
         xy8_block.append(pihalf_element)
-        xy8_block.append(laser_element)
-        xy8_block.append(delay_element)
-        xy8_block.append(waiting_element)
+        self._append_readout(xy8_block, laser_element, delay_element, waiting_element)
         if alternating:
-            xy8_block.append(pihalf_element)
+            xy8_block.append(pihalf_off_element)
             xy8_block.append(tauhalf_element)
             for n in range(xy8_order):
-                xy8_block.append(pix_element)
+                xy8_block.append(pix_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(piy_element)
+                xy8_block.append(piy_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(pix_element)
+                xy8_block.append(pix_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(piy_element)
+                xy8_block.append(piy_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(piy_element)
+                xy8_block.append(piy_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(pix_element)
+                xy8_block.append(pix_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(piy_element)
+                xy8_block.append(piy_off_element)
                 xy8_block.append(tau_element)
-                xy8_block.append(pix_element)
+                xy8_block.append(pix_off_element)
                 if n != xy8_order - 1:
                     xy8_block.append(tau_element)
             xy8_block.append(tauhalf_element)
-            xy8_block.append(pi3half_element)
-            xy8_block.append(laser_element)
-            xy8_block.append(delay_element)
-            xy8_block.append(waiting_element)
+            xy8_block.append(pihalf_off_element)
+            self._append_readout(xy8_block, laser_element, delay_element, waiting_element)
         created_blocks.append(xy8_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((xy8_block.name, num_of_points - 1))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = num_of_points * 2 if alternating else num_of_points
@@ -1137,6 +1028,9 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                            amp=self.microwave_amplitude,
                                            freq=self.microwave_frequency,
                                            phase=90)
+        pihalf_off_element = self._get_mw_off_element(pihalf_element)
+        pix_off_element = self._get_mw_off_element(pix_element)
+        piy_off_element = self._get_mw_off_element(piy_element)
 
         # Create block and append to created_blocks list
         xy8_block = PulseBlock(name=name)
@@ -1165,43 +1059,36 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                     xy8_block.append(tau_element)
             xy8_block.append(tauhalf_element)
             xy8_block.append(pihalf_element)
-            xy8_block.append(laser_element)
-            xy8_block.append(delay_element)
-            xy8_block.append(waiting_element)
+            self._append_readout(xy8_block, laser_element, delay_element, waiting_element)
             if alternating:
-                xy8_block.append(pihalf_element)
+                xy8_block.append(pihalf_off_element)
                 xy8_block.append(tauhalf_element)
                 for n in range(xy8_order):
-                    xy8_block.append(pix_element)
+                    xy8_block.append(pix_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(piy_element)
+                    xy8_block.append(piy_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(pix_element)
+                    xy8_block.append(pix_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(piy_element)
+                    xy8_block.append(piy_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(piy_element)
+                    xy8_block.append(piy_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(pix_element)
+                    xy8_block.append(pix_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(piy_element)
+                    xy8_block.append(piy_off_element)
                     xy8_block.append(tau_element)
-                    xy8_block.append(pix_element)
+                    xy8_block.append(pix_off_element)
                     if n != xy8_order - 1:
                         xy8_block.append(tau_element)
                 xy8_block.append(tauhalf_element)
-                xy8_block.append(pi3half_element)
-                xy8_block.append(laser_element)
-                xy8_block.append(delay_element)
-                xy8_block.append(waiting_element)
+                xy8_block.append(pihalf_off_element)
+                self._append_readout(xy8_block, laser_element, delay_element, waiting_element)
         created_blocks.append(xy8_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=True)
         block_ensemble.append((xy8_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # add metadata to invoke settings later on
         number_of_lasers = num_of_points * 2 if alternating else num_of_points
@@ -1243,29 +1130,12 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
         delay_element = self._get_delay_gate_element()
         # Create PulseBlock and append PulseBlockElements
         readout_block = PulseBlock(name='{0}_readout'.format(name))
-        readout_block.append(laser_element)
-        readout_block.append(delay_element)
+        self._append_readout(readout_block, laser_element, delay_element)
         created_blocks.append(readout_block)
         # Create PulseBlockEnsemble and append block to it
         readout_ensemble = PulseBlockEnsemble(name='{0}_readout'.format(name), rotating_frame=False)
         readout_ensemble.append((readout_block.name, 0))
         created_ensembles.append(readout_ensemble)
-
-        if self.sync_channel:
-            # Create the last readout PulseBlockEnsemble including a sync trigger
-            # Get necessary PulseBlockElements
-            sync_element = self._get_sync_element()
-            # Create PulseBlock and append PulseBlockElements
-            sync_readout_block = PulseBlock(name='{0}_readout_sync'.format(name))
-            sync_readout_block.append(laser_element)
-            sync_readout_block.append(delay_element)
-            sync_readout_block.append(sync_element)
-            created_blocks.append(sync_readout_block)
-            # Create PulseBlockEnsemble and append block to it
-            sync_readout_ensemble = PulseBlockEnsemble(name='{0}_readout_sync'.format(name),
-                                                       rotating_frame=False)
-            sync_readout_ensemble.append((sync_readout_block.name, 0))
-            created_ensembles.append(sync_readout_ensemble)
 
         # Create the tau/waiting PulseBlockEnsemble
         # Get tau PulseBlockElement
@@ -1289,10 +1159,7 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
             count_length += k * self._get_ensemble_count_length(ensemble=tau_ensemble,
                                                                 created_blocks=created_blocks)
 
-            if self.sync_channel and k == k_array[-1]:
-                t1_sequence.append(sync_readout_ensemble.name)
-            else:
-                t1_sequence.append(readout_ensemble.name)
+            t1_sequence.append(readout_ensemble.name)
             count_length += self._get_ensemble_count_length(ensemble=readout_ensemble,
                                                             created_blocks=created_blocks)
         # Make the sequence loop infinitely by setting the go_to parameter of the last sequence
@@ -1364,17 +1231,13 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                                                      + freq_overlap),
                                                           phase=0)
             chirpedodmr_block.append(mw_element)
-            chirpedodmr_block.append(laser_element)
-            chirpedodmr_block.append(delay_element)
-            chirpedodmr_block.append(waiting_element)
+            self._append_readout(chirpedodmr_block, laser_element, delay_element,
+                                 waiting_element)
         created_blocks.append(chirpedodmr_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((chirpedodmr_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # chirp range
         pulse_freq_range = mw_freq + mw_freq_incr / 2. + freq_overlap - (
@@ -1492,17 +1355,13 @@ class BasicPredefinedGenerator(PredefinedGeneratorBase):
                                                       phase=0,
                                                       truncation_ratio=truncation_ratio)
             chirpedodmr_block.append(mw_element)
-            chirpedodmr_block.append(laser_element)
-            chirpedodmr_block.append(delay_element)
-            chirpedodmr_block.append(waiting_element)
+            self._append_readout(chirpedodmr_block, laser_element, delay_element,
+                                 waiting_element)
         created_blocks.append(chirpedodmr_block)
 
         # Create block ensemble
         block_ensemble = PulseBlockEnsemble(name=name, rotating_frame=False)
         block_ensemble.append((chirpedodmr_block.name, 0))
-
-        # Create and append sync trigger block if needed
-        self._add_trigger(created_blocks=created_blocks, block_ensemble=block_ensemble)
 
         # chirp range
         pulse_freq_range = mw_freq + mw_freq_incr / 2. + freq_overlap - (

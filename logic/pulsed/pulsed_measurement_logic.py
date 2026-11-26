@@ -112,6 +112,8 @@ class PulsedMeasurementLogic(GenericLogic):
     # Internal signals
     sigStartTimer = QtCore.Signal()
     sigStopTimer = QtCore.Signal()
+    # point-by-point mode: emitted with the extracted signal when a single point finishes
+    sigSinglePointDone = QtCore.Signal(float, float)
 
     def __init__(self, config, **kwargs):
         super().__init__(config=config, **kwargs)
@@ -123,6 +125,12 @@ class PulsedMeasurementLogic(GenericLogic):
 
         # timer for measurement
         self.__analysis_timer = None
+        self.__point_timer = None
+        self.__point_integration_time = 1.0
+        self.__point_max_counts = 0
+        self.__point_analysis_shift_logged = False
+        self.point_analysis_rising_time = 0.0
+        self.point_analysis_windows_absolute = False
         self.__start_time = 0
         self.__elapsed_time = 0
         self.__elapsed_sweeps = 0
@@ -167,6 +175,13 @@ class PulsedMeasurementLogic(GenericLogic):
         self.__analysis_timer.setInterval(round(1000. * self.__timer_interval))
         self.__analysis_timer.timeout.connect(self._pulsed_analysis_loop,
                                               QtCore.Qt.QueuedConnection)
+
+        # point-by-point mode: poll timer for accumulating a single point
+        self.__point_timer = QtCore.QTimer()
+        self.__point_timer.setSingleShot(False)
+        self.__point_timer.setInterval(200)
+        self.__point_timer.timeout.connect(self._single_point_poll,
+                                           QtCore.Qt.QueuedConnection)
 
         # Fitting
         self.fc = self.fitlogic().make_fit_container('pulsed', '1d')
@@ -226,6 +241,7 @@ class PulsedMeasurementLogic(GenericLogic):
         self.analysis_parameters = self._pulseanalyzer.full_settings_dict
 
         self.__analysis_timer.timeout.disconnect()
+        self.__point_timer.timeout.disconnect()
         self.sigStartTimer.disconnect()
         self.sigStopTimer.disconnect()
         return
@@ -405,6 +421,38 @@ class PulsedMeasurementLogic(GenericLogic):
             self.log.error('Failed to turn off external CW microwave output.')
         self.sigExtMicrowaveRunningUpdated.emit(self.microwave().get_status()[1])
         return err
+
+    def prepare_microwave_for_measurement(self):
+        """Apply and verify CW settings before starting a pulse measurement.
+
+        The SRS cannot be reconfigured reliably while its RF output is active.
+        Merely calling ``cw_on`` can therefore retain a stale hardware frequency
+        even though the GUI displays a newer value.
+        """
+        if not self.__use_ext_microwave:
+            return 0
+        if self.microwave().get_status()[1]:
+            if self.microwave_off() < 0:
+                return -1
+        requested_freq = self.__microwave_freq
+        requested_power = self.__microwave_power
+        actual_freq, actual_power, dummy = self.microwave().set_cw(
+            frequency=requested_freq, power=requested_power)
+        self.__microwave_freq = float(actual_freq)
+        self.__microwave_power = float(actual_power)
+        self.sigExtMicrowaveSettingsUpdated.emit({
+            'power': self.__microwave_power,
+            'frequency': self.__microwave_freq,
+            'use_ext_microwave': self.__use_ext_microwave})
+        if (abs(requested_freq - self.__microwave_freq) > 1.0 or
+                abs(requested_power - self.__microwave_power) > 1e-3):
+            self.log.error(
+                'External microwave verification failed: requested {0:.9f} GHz, '
+                '{1:.3f} dBm; hardware reports {2:.9f} GHz, {3:.3f} dBm.'.format(
+                    requested_freq / 1e9, requested_power,
+                    self.__microwave_freq / 1e9, self.__microwave_power))
+            return -1
+        return self.microwave_on()
 
     @QtCore.Slot(bool)
     def toggle_microwave(self, switch_on):
@@ -788,7 +836,11 @@ class PulsedMeasurementLogic(GenericLogic):
 
                 # start microwave source
                 if self.__use_ext_microwave:
-                    self.microwave_on()
+                    if self.prepare_microwave_for_measurement() < 0:
+                        self.log.error('Aborting measurement: external microwave setup failed.')
+                        self.module_state.unlock()
+                        self.sigMeasurementStatusUpdated.emit(False, False)
+                        return
                 # start fast counter
                 self.fast_counter_on()
                 # start pulse generator
@@ -1096,6 +1148,103 @@ class PulsedMeasurementLogic(GenericLogic):
                            'configured in measurement settings.'.format(self._number_of_lasers,
                                                                         self.__fast_counter_gates))
         return
+
+    @QtCore.Slot(float, float, int)
+    def acquire_single_point(self, record_length_s, integration_time_s, max_counts_per_bin):
+        """ Point-by-point mode: accumulate ONE single-point histogram and, once
+        the stop condition is reached, extract its readout signal (emitted via
+        sigSinglePointDone). Assumes the single-point sequence is already loaded
+        on the pulse generator (done by pulsedmasterlogic).
+
+        @param float record_length_s: histogram length for this point
+        @param float integration_time_s: max accumulation time in s (0 disables)
+        @param int max_counts_per_bin: stop when a bin reaches this (0 disables)
+        """
+        self.__point_integration_time = integration_time_s
+        self.__point_max_counts = max_counts_per_bin
+        self.__point_analysis_shift_logged = False
+        self.__start_time = time.time()
+        # exactly one readout laser per point -> extractor looks for a single pulse
+        self._number_of_lasers = 1
+        self.set_fast_counter_settings(bin_width=self.__fast_counter_binwidth,
+                                       record_length=record_length_s,
+                                       number_of_gates=0)
+        self.fast_counter_on()
+        self.pulse_generator_on()
+        self.__point_timer.start()
+
+    def set_point_analysis_windows(self, method, signal_start, signal_end,
+                                   norm_start=0.0, norm_end=0.0):
+        """Scalar-only helper for scripts/live diagnostics."""
+        settings = {'method': str(method),
+                    'signal_start': float(signal_start),
+                    'signal_end': float(signal_end),
+                    'norm_start': float(norm_start),
+                    'norm_end': float(norm_end)}
+        self.set_analysis_settings(settings)
+        return self.analysis_settings
+
+    @QtCore.Slot()
+    def abort_single_point(self):
+        """Immediately stop a point-by-point acquisition, if one is active."""
+        if self.__point_timer is not None:
+            self.__point_timer.stop()
+        self.fast_counter_off()
+        self.pulse_generator_off()
+
+    def _single_point_poll(self):
+        """ Poll the single-point accumulation; when the stop condition is met,
+        stop, extract the one readout pulse and emit its signal. """
+        try:
+            fc_data, info_dict = self._get_raw_data()
+        except Exception:
+            self.log.exception('Point-by-point: error reading fast counter.')
+            self.__point_timer.stop()
+            self.sigSinglePointDone.emit(0.0, 0.0)
+            return
+
+        elapsed = info_dict.get('elapsed_time') or 0.0
+        max_count = int(np.max(fc_data)) if np.size(fc_data) else 0
+        # Maximum-bin mode is an accumulation target, not a secondary early-stop
+        # option. When enabled it takes precedence over integration time.
+        time_done = (self.__point_max_counts <= 0 and
+                     self.__point_integration_time > 0 and
+                     elapsed >= self.__point_integration_time)
+        count_done = self.__point_max_counts > 0 and max_count >= self.__point_max_counts
+        if not (time_done or count_done):
+            return
+
+        self.__point_timer.stop()
+        self.fast_counter_off()
+        self.pulse_generator_off()
+
+        # Point histograms are explicitly synchronized by d_ch3.  Analyse the
+        # complete raw histogram in fixed post-sync coordinates; threshold
+        # extraction would redefine the laser edge independently at every point
+        # and make otherwise fixed analysis windows slide by tens of ns.
+        self.raw_data = fc_data
+        self.laser_data = np.reshape(self.raw_data, (1, -1))
+        self.point_analysis_rising_time = 0.0
+        self.point_analysis_windows_absolute = True
+        record_duration = self.laser_data.shape[1] * self.__fast_counter_binwidth
+        analysis = self.analysis_settings
+        window_ends = [analysis[key] for key in ('signal_end', 'norm_end')
+                       if key in analysis]
+        if window_ends and max(window_ends) > record_duration:
+            self.log.error(
+                'Analysis window ends at {0:.3f} us, beyond the point histogram '
+                'length of {1:.3f} us.'.format(
+                    max(window_ends) * 1e6, record_duration * 1e6))
+            sig = np.zeros(1, dtype=float)
+            _err = np.zeros(1, dtype=float)
+        else:
+            sig, _err = self._analyze_laser_pulses()
+        signal = float(sig[0]) if np.size(sig) else 0.0
+        error = float(_err[0]) if np.size(_err) else 0.0
+        reason = ('max-bin target' if count_done else 'integration-time target')
+        self.log.info('Point acquisition reached {0}: max bin {1:d}, elapsed {2:.3f} s.'
+                      ''.format(reason, max_count, elapsed))
+        self.sigSinglePointDone.emit(signal, error)
 
     def _pulsed_analysis_loop(self):
         """ Acquires laser pulses from fast counter,

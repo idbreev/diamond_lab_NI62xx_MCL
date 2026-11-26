@@ -354,6 +354,20 @@ class PulsedMeasurementGui(GUIBase):
         self._pa.time_param_ana_periode_DoubleSpinBox.editingFinished.connect(self.measurement_timer_changed)
         self._pa.ana_param_errorbars_CheckBox.toggled.connect(self.toggle_error_bars)
         self._pa.second_plot_ComboBox.currentIndexChanged[str].connect(self.second_plot_changed)
+        self._pa.pbp_mode_ComboBox.currentIndexChanged.connect(
+            self.point_by_point_settings_changed)
+        self._pa.pbp_spacing_ComboBox.currentIndexChanged.connect(
+            self.point_by_point_settings_changed)
+        self._pa.pbp_integration_time_DSpinBox.editingFinished.connect(
+            self.point_by_point_settings_changed)
+        self._pa.pbp_max_counts_SpinBox.editingFinished.connect(
+            self.point_by_point_settings_changed)
+        self._pa.pbp_record_length_DSpinBox.editingFinished.connect(
+            self.point_by_point_settings_changed)
+        self._pa.pbp_auto_refocus_CheckBox.toggled.connect(
+            self.point_by_point_settings_changed)
+        self._pa.pbp_refocus_interval_DSpinBox.editingFinished.connect(
+            self.point_by_point_settings_changed)
         return
 
     def _connect_extraction_tab_signals(self):
@@ -382,6 +396,10 @@ class PulsedMeasurementGui(GUIBase):
         self.pulsedmasterlogic().sigTimerUpdated.connect(self.measurement_timer_updated)
         self.pulsedmasterlogic().sigFitUpdated.connect(self.fit_data_updated)
         self.pulsedmasterlogic().sigMeasurementStatusUpdated.connect(self.measurement_status_updated)
+        self.pulsedmasterlogic().sigPointByPointProgress.connect(
+            self.point_by_point_progress_updated)
+        self.pulsedmasterlogic().sigPointByPointRefocus.connect(
+            self.point_by_point_refocus_updated)
         self.pulsedmasterlogic().sigPulserRunningUpdated.connect(self.pulser_running_updated)
         self.pulsedmasterlogic().sigExtMicrowaveRunningUpdated.connect(self.microwave_running_updated)
         self.pulsedmasterlogic().sigExtMicrowaveSettingsUpdated.connect(self.microwave_settings_updated)
@@ -507,6 +525,13 @@ class PulsedMeasurementGui(GUIBase):
         self._pa.time_param_ana_periode_DoubleSpinBox.editingFinished.disconnect()
         self._pa.ana_param_errorbars_CheckBox.toggled.disconnect()
         self._pa.second_plot_ComboBox.currentIndexChanged[str].disconnect()
+        self._pa.pbp_mode_ComboBox.currentIndexChanged.disconnect()
+        self._pa.pbp_spacing_ComboBox.currentIndexChanged.disconnect()
+        self._pa.pbp_integration_time_DSpinBox.editingFinished.disconnect()
+        self._pa.pbp_max_counts_SpinBox.editingFinished.disconnect()
+        self._pa.pbp_record_length_DSpinBox.editingFinished.disconnect()
+        self._pa.pbp_auto_refocus_CheckBox.toggled.disconnect()
+        self._pa.pbp_refocus_interval_DSpinBox.editingFinished.disconnect()
         return
 
     def _disconnect_extraction_tab_signals(self):
@@ -542,6 +567,8 @@ class PulsedMeasurementGui(GUIBase):
         self.pulsedmasterlogic().sigTimerUpdated.disconnect()
         self.pulsedmasterlogic().sigFitUpdated.disconnect()
         self.pulsedmasterlogic().sigMeasurementStatusUpdated.disconnect()
+        self.pulsedmasterlogic().sigPointByPointProgress.disconnect()
+        self.pulsedmasterlogic().sigPointByPointRefocus.disconnect()
         self.pulsedmasterlogic().sigPulserRunningUpdated.disconnect()
         self.pulsedmasterlogic().sigExtMicrowaveRunningUpdated.disconnect()
         self.pulsedmasterlogic().sigExtMicrowaveSettingsUpdated.disconnect()
@@ -678,6 +705,11 @@ class PulsedMeasurementGui(GUIBase):
 
         @param bool isChecked: start scan if that is possible
         """
+        # A click moves focus away from the last edited acquisition field. Qt
+        # can deliver that editingFinished signal after this triggered signal,
+        # so commit all point settings explicitly before starting.
+        if isChecked:
+            self.point_by_point_settings_changed()
         self.pulsedmasterlogic().toggle_pulsed_measurement(isChecked)
         return
 
@@ -701,6 +733,11 @@ class PulsedMeasurementGui(GUIBase):
 
         # Enable/Disable widgets
         if is_running:
+            self._pa.pbp_mode_ComboBox.setEnabled(False)
+            self._pa.pbp_spacing_ComboBox.setEnabled(False)
+            self._pa.pbp_integration_time_DSpinBox.setEnabled(False)
+            self._pa.pbp_max_counts_SpinBox.setEnabled(False)
+            self._pa.pbp_record_length_DSpinBox.setEnabled(False)
             self._pgs.gen_use_interleave_CheckBox.setEnabled(False)
             self._pgs.gen_sample_freq_DSpinBox.setEnabled(False)
             self._pgs.gen_activation_config_ComboBox.setEnabled(False)
@@ -733,6 +770,8 @@ class PulsedMeasurementGui(GUIBase):
             if not self._mw.action_run_stop.isChecked():
                 self._mw.action_run_stop.toggle()
         else:
+            self._pa.pbp_mode_ComboBox.setEnabled(True)
+            self._update_point_by_point_widget_state()
             self._pgs.gen_use_interleave_CheckBox.setEnabled(True)
             self._pgs.gen_sample_freq_DSpinBox.setEnabled(True)
             self._pgs.gen_activation_config_ComboBox.setEnabled(True)
@@ -774,7 +813,99 @@ class PulsedMeasurementGui(GUIBase):
         # unblock signals
         self._mw.action_run_stop.blockSignals(False)
         self._mw.action_continue_pause.blockSignals(False)
+        self._update_point_by_point_widget_state()
         return
+
+    @QtCore.Slot()
+    def point_by_point_settings_changed(self):
+        """Apply acquisition-mode controls shown in the Analysis tab."""
+        master = self.pulsedmasterlogic()
+        if master._pbp_running or master.status_dict.get('measurement_running', False):
+            return
+        mode = self._pa.pbp_mode_ComboBox.currentData()
+        spacing = self._pa.pbp_spacing_ComboBox.currentData()
+        try:
+            settings = master.set_point_by_point_settings(
+                mode=mode,
+                integration_time=self._pa.pbp_integration_time_DSpinBox.value(),
+                max_counts_per_bin=self._pa.pbp_max_counts_SpinBox.value(),
+                spacing=spacing,
+                record_length=self._pa.pbp_record_length_DSpinBox.value(),
+                auto_refocus=self._pa.pbp_auto_refocus_CheckBox.isChecked(),
+                refocus_interval_min=self._pa.pbp_refocus_interval_DSpinBox.value())
+        except (TypeError, ValueError) as err:
+            self.log.error(str(err))
+            settings = master.point_by_point_settings
+        self._set_point_by_point_widgets(settings)
+
+    def _set_point_by_point_widgets(self, settings):
+        """Synchronize point-by-point widgets from master-logic settings."""
+        widgets = (self._pa.pbp_mode_ComboBox,
+                   self._pa.pbp_spacing_ComboBox,
+                   self._pa.pbp_integration_time_DSpinBox,
+                   self._pa.pbp_max_counts_SpinBox,
+                   self._pa.pbp_record_length_DSpinBox,
+                   self._pa.pbp_auto_refocus_CheckBox,
+                   self._pa.pbp_refocus_interval_DSpinBox)
+        for widget in widgets:
+            widget.blockSignals(True)
+        mode_index = self._pa.pbp_mode_ComboBox.findData(settings.get('mode', 'sweep'))
+        spacing_index = self._pa.pbp_spacing_ComboBox.findData(
+            settings.get('spacing', 'as_loaded'))
+        self._pa.pbp_mode_ComboBox.setCurrentIndex(max(0, mode_index))
+        self._pa.pbp_spacing_ComboBox.setCurrentIndex(max(0, spacing_index))
+        self._pa.pbp_integration_time_DSpinBox.setValue(
+            settings.get('integration_time', 2.0))
+        self._pa.pbp_max_counts_SpinBox.setValue(
+            settings.get('max_counts_per_bin', 0))
+        self._pa.pbp_record_length_DSpinBox.setValue(
+            settings.get('record_length', 3.0e-6))
+        self._pa.pbp_auto_refocus_CheckBox.setChecked(
+            settings.get('auto_refocus', False))
+        self._pa.pbp_refocus_interval_DSpinBox.setValue(
+            settings.get('refocus_interval_min', 10.0))
+        for widget in widgets:
+            widget.blockSignals(False)
+        self._update_point_by_point_widget_state()
+
+    def _update_point_by_point_widget_state(self):
+        point_mode = self._pa.pbp_mode_ComboBox.currentData() == 'point_by_point'
+        idle = not self._mw.action_run_stop.isChecked()
+        self._pa.pbp_spacing_ComboBox.setEnabled(point_mode and idle)
+        self._pa.pbp_integration_time_DSpinBox.setEnabled(point_mode and idle)
+        self._pa.pbp_max_counts_SpinBox.setEnabled(point_mode and idle)
+        self._pa.pbp_auto_refocus_CheckBox.setEnabled(point_mode and idle)
+        self._pa.pbp_refocus_interval_DSpinBox.setEnabled(
+            point_mode and idle and self._pa.pbp_auto_refocus_CheckBox.isChecked())
+        # Calculated from PicoHarp delay + sequence readout duration + margin.
+        self._pa.pbp_record_length_DSpinBox.setEnabled(False)
+        self._mw.action_continue_pause.setEnabled(not point_mode and
+                                                  self._mw.action_run_stop.isChecked())
+
+    @QtCore.Slot(int, int, float)
+    def point_by_point_progress_updated(self, point, total, controlled_value):
+        if point <= 0:
+            self._pa.pbp_status_Label.setText('Idle / complete')
+        else:
+            self._pa.pbp_record_length_DSpinBox.blockSignals(True)
+            self._pa.pbp_record_length_DSpinBox.setValue(
+                self.pulsedmasterlogic().point_by_point_settings['record_length'])
+            self._pa.pbp_record_length_DSpinBox.blockSignals(False)
+            self._pa.pbp_status_Label.setText(
+                'Point {0}/{1}, controlled variable = {2:.6g}'.format(
+                    point, total, controlled_value))
+
+    @QtCore.Slot(bool, object)
+    def point_by_point_refocus_updated(self, active, optimal_pos):
+        if active:
+            self._pa.pbp_status_Label.setText(
+                'Optimizing confocal position between completed points…')
+        elif optimal_pos is not None and len(optimal_pos) >= 3:
+            self._pa.pbp_status_Label.setText(
+                'Optimization complete: x={0:.3f} µm, y={1:.3f} µm, z={2:.3f} µm; '
+                'resuming next point'.format(
+                    optimal_pos[0] * 1e6, optimal_pos[1] * 1e6,
+                    optimal_pos[2] * 1e6))
 
     @QtCore.Slot()
     def pull_data_clicked(self):
@@ -1952,6 +2083,34 @@ class PulsedMeasurementGui(GUIBase):
                 self._sg.load_sequence_PushButton.setEnabled(False)
                 self._sg.samplo_sequence_PushButton.setEnabled(False)
                 self._sg.sample_sequence_PushButton.setEnabled(False)
+
+        # A predefined method creates the same editable objects as the normal
+        # editors.  Show the generated object there immediately so its exact
+        # blocks, repetitions and sequence steps are visible to the user.
+        if asset_name is not None:
+            if is_sequence:
+                self.update_sequence_dict(self.pulsedmasterlogic().saved_pulse_sequences)
+                index = self._sg.saved_sequences_ComboBox.findText(asset_name)
+                if index >= 0:
+                    self._sg.saved_sequences_ComboBox.setCurrentIndex(index)
+                    self.editor_load_sequence_clicked()
+                    self._mw.tabWidget.setCurrentWidget(self._sg)
+            else:
+                self.update_block_dict(self.pulsedmasterlogic().saved_pulse_blocks)
+                self.update_ensemble_dict(
+                    self.pulsedmasterlogic().saved_pulse_block_ensembles)
+                index = self._pg.saved_ensembles_ComboBox.findText(asset_name)
+                if index >= 0:
+                    self._pg.saved_ensembles_ComboBox.setCurrentIndex(index)
+                    self.editor_load_ensemble_clicked()
+                    ensemble = self.pulsedmasterlogic().saved_pulse_block_ensembles[asset_name]
+                    if ensemble.block_list:
+                        block_name = ensemble.block_list[0][0]
+                        block_index = self._pg.saved_blocks_ComboBox.findText(block_name)
+                        if block_index >= 0:
+                            self._pg.saved_blocks_ComboBox.setCurrentIndex(block_index)
+                            self.editor_load_block_clicked()
+                    self._mw.tabWidget.setCurrentWidget(self._pg)
         return
 
     @QtCore.Slot(list)
@@ -2181,6 +2340,70 @@ class PulsedMeasurementGui(GUIBase):
     def _activate_analysis_ui(self):
         """ Initialize, connect and configure the 'Analysis' Tab.
         """
+        # Point-by-point acquisition controls are added to the existing Analysis
+        # tab at runtime so all established pulsed GUI tabs/editors remain intact.
+        self._pa.pbp_GroupBox = QtWidgets.QGroupBox('Acquisition Mode')
+        pbp_layout = QtWidgets.QGridLayout(self._pa.pbp_GroupBox)
+        self._pa.pbp_mode_ComboBox = QtWidgets.QComboBox()
+        self._pa.pbp_mode_ComboBox.addItem('Full sweep (one histogram)', 'sweep')
+        self._pa.pbp_mode_ComboBox.addItem('Point by point', 'point_by_point')
+        self._pa.pbp_spacing_ComboBox = QtWidgets.QComboBox()
+        self._pa.pbp_spacing_ComboBox.addItem('As loaded', 'as_loaded')
+        self._pa.pbp_spacing_ComboBox.addItem('Log between endpoints', 'log')
+        self._pa.pbp_integration_time_DSpinBox = ScienDSpinBox()
+        self._pa.pbp_integration_time_DSpinBox.setRange(0.0, 1e9)
+        self._pa.pbp_integration_time_DSpinBox.setSuffix('s')
+        self._pa.pbp_integration_time_DSpinBox.setToolTip(
+            'Stop each point after this integration time. Set 0 to disable.')
+        self._pa.pbp_max_counts_SpinBox = QtWidgets.QSpinBox()
+        self._pa.pbp_max_counts_SpinBox.setRange(0, 2147483647)
+        self._pa.pbp_max_counts_SpinBox.setSpecialValueText('disabled')
+        self._pa.pbp_max_counts_SpinBox.setToolTip(
+            'Accumulate each point until the largest raw histogram bin reaches '
+            'this count. When enabled, this target overrides integration time.')
+        self._pa.pbp_record_length_DSpinBox = ScienDSpinBox()
+        self._pa.pbp_record_length_DSpinBox.setRange(1e-9, 33.55e-6)
+        self._pa.pbp_record_length_DSpinBox.setSuffix('s')
+        self._pa.pbp_record_length_DSpinBox.setToolTip(
+            'Calculated automatically from the measured PicoHarp delay, the '
+            'readout laser duration in the sequence, and a safety margin.')
+        self._pa.pbp_auto_refocus_CheckBox = QtWidgets.QCheckBox(
+            'Periodic confocal optimization')
+        self._pa.pbp_auto_refocus_CheckBox.setToolTip(
+            'After the interval expires, finish the current point, optimize '
+            'the confocal position, and then resume with the next point.')
+        self._pa.pbp_refocus_interval_DSpinBox = QtWidgets.QDoubleSpinBox()
+        self._pa.pbp_refocus_interval_DSpinBox.setDecimals(1)
+        self._pa.pbp_refocus_interval_DSpinBox.setRange(0.1, 1440.0)
+        self._pa.pbp_refocus_interval_DSpinBox.setSingleStep(1.0)
+        self._pa.pbp_refocus_interval_DSpinBox.setSuffix(' min')
+        self._pa.pbp_refocus_interval_DSpinBox.setToolTip(
+            'Elapsed measurement time between confocal optimizations. '
+            'Optimization is started only after a point finishes.')
+        pbp_layout.addWidget(QtWidgets.QLabel('Mode:'), 0, 0)
+        pbp_layout.addWidget(self._pa.pbp_mode_ComboBox, 0, 1)
+        pbp_layout.addWidget(QtWidgets.QLabel('Point spacing:'), 0, 2)
+        pbp_layout.addWidget(self._pa.pbp_spacing_ComboBox, 0, 3)
+        pbp_layout.addWidget(QtWidgets.QLabel('Integration / point:'), 1, 0)
+        pbp_layout.addWidget(self._pa.pbp_integration_time_DSpinBox, 1, 1)
+        pbp_layout.addWidget(QtWidgets.QLabel('Maximum counts / bin:'), 1, 2)
+        pbp_layout.addWidget(self._pa.pbp_max_counts_SpinBox, 1, 3)
+        pbp_layout.addWidget(QtWidgets.QLabel('Calculated histogram length:'), 2, 0)
+        pbp_layout.addWidget(self._pa.pbp_record_length_DSpinBox, 2, 1)
+        pbp_layout.addWidget(self._pa.pbp_auto_refocus_CheckBox, 2, 2)
+        pbp_layout.addWidget(self._pa.pbp_refocus_interval_DSpinBox, 2, 3)
+        source_label = QtWidgets.QLabel(
+            'Source: the currently loaded PulseBlockEnsemble. In point-by-point mode, '
+            'each repetition is rendered as one independent sequence. Raw post-sync '
+            'histogram windows, fitting and saving below are reused; pulse extraction '
+            'is not used.')
+        source_label.setWordWrap(True)
+        pbp_layout.addWidget(source_label, 3, 0, 1, 4)
+        self._pa.pbp_status_Label = QtWidgets.QLabel('Idle')
+        pbp_layout.addWidget(QtWidgets.QLabel('Status:'), 4, 0)
+        pbp_layout.addWidget(self._pa.pbp_status_Label, 4, 1, 1, 3)
+        self._pa.gridLayout_28.addWidget(self._pa.pbp_GroupBox, 1, 0)
+
         # Configure the main pulse analysis display:
         self.signal_image = pg.PlotDataItem(pen=pg.mkPen(palette.c1, style=QtCore.Qt.DotLine),
                                             style=QtCore.Qt.DotLine,
@@ -2272,6 +2495,8 @@ class PulsedMeasurementGui(GUIBase):
         self.toggle_error_bars(self._ana_param_errorbars)
         self.second_plot_changed(self.pulsedmasterlogic().alternative_data_type)
         self.measurement_data_updated()
+        self._set_point_by_point_widgets(
+            self.pulsedmasterlogic().point_by_point_settings)
         return
 
     def _deactivate_analysis_ui(self):
@@ -3078,6 +3303,15 @@ class PulsedMeasurementGui(GUIBase):
         """
         laser_index = self._pe.laserpulses_ComboBox.currentIndex()
         show_raw = self._pe.laserpulses_display_raw_CheckBox.isChecked()
+        point_mode = (self.pulsedmasterlogic().point_by_point_settings['mode'] ==
+                      'point_by_point')
+        if point_mode:
+            # A point has one sync-referenced histogram. Show that raw time axis
+            # and place the analysis windows at their actual post-sync times.
+            show_raw = True
+            self._pe.laserpulses_display_raw_CheckBox.blockSignals(True)
+            self._pe.laserpulses_display_raw_CheckBox.setChecked(True)
+            self._pe.laserpulses_display_raw_CheckBox.blockSignals(False)
         is_gated = len(self.pulsedmasterlogic().raw_data.shape) > 1
 
         # Determine the right array to plot as y-data
@@ -3101,6 +3335,19 @@ class PulsedMeasurementGui(GUIBase):
 
         # Plot data
         self.lasertrace_image.setData(x=x_data, y=y_data)
+        if point_mode:
+            settings = self.pulsedmasterlogic().analysis_settings
+            offset = (0.0 if self.pulsedmasterlogic().point_analysis_windows_absolute
+                      else self.pulsedmasterlogic().point_analysis_rising_time)
+            lines_and_keys = ((self.sig_start_line, 'signal_start'),
+                              (self.sig_end_line, 'signal_end'),
+                              (self.ref_start_line, 'norm_start'),
+                              (self.ref_end_line, 'norm_end'))
+            for line, key in lines_and_keys:
+                if key in settings:
+                    line.blockSignals(True)
+                    line.setValue(settings[key] + offset)
+                    line.blockSignals(False)
         return
 
 

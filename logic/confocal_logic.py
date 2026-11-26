@@ -519,11 +519,11 @@ class ConfocalLogic(GenericLogic):
             if self._3DscanODMR:
                 # Define the start and end frequencies and number of points for ODMR
                 start_frequency = self._odmr_counter.mw_starts[0]
-                print("Проверка start_frequency: ", start_frequency)
+                print("Test start_frequency: ", start_frequency)
                 end_frequency = self._odmr_counter.mw_stops[0]
-                print("Проверка end_frequency: ", end_frequency)
+                print("Test end_frequency: ", end_frequency)
                 num_points = self._odmr_counter.mw_steps[0]
-                print("Проверка num_points: ", num_points)
+                print("Test num_points: ", num_points)
 
                 # Checks if the frequency start and end values are ok
                 if end_frequency < start_frequency:
@@ -534,7 +534,7 @@ class ConfocalLogic(GenericLogic):
                 # creates an array of evenly spaced frequencies over the interval
                 # start_frequency, end_frequency and the spacing is equal to num_points
                 self._ODMR_Frequencies = np.arange(start_frequency, end_frequency + num_points, num_points) # np.linspace(start_frequency, end_frequency, num_points)
-                print("Проверка len(_ODMR_Frequencies): ", len(self._ODMR_Frequencies))
+                print("Test len(_ODMR_Frequencies): ", len(self._ODMR_Frequencies))
                 self._ODMRL = self._ODMR_Frequencies
 
         self._XL = self._X
@@ -1071,7 +1071,7 @@ class ConfocalLogic(GenericLogic):
         for x_count in range(x_len):
             # Make an ODMR scan line
             # Fix X coordinate
-            print("Проверка x_count: ", x_count)
+            print("Test x_count: ", x_count)
 
             xline[0, :] = line_path[0, x_count] * np.ones(2)
             self._scanning_device.scan_line(xline, pixel_clock=True)
@@ -1079,17 +1079,17 @@ class ConfocalLogic(GenericLogic):
             odmr_line[0, :] = line_path[0, x_count] * np.ones(self._ODMRL.shape)
             # scan along frequencies
             line_counts = self._odmr_counter.scan_single_line_with_wait()
-            print("Проверка np.amax(line_counts): ",  np.amax(line_counts))
-            print("Проверка len(line_counts): ", len(line_counts))
+            print("Test np.amax(line_counts): ",  np.amax(line_counts))
+            print("Test len(line_counts): ", len(line_counts))
 
             # return the scanner to the start of next Z line, counts are thrown away
             # self._scanning_device.scan_line(return_zline)
 
             # self._current_x = line_path[0, x_count]
             # self._change_position("scan")
-            # print("Проверка line_path[0, x_count]: ", line_path[0, x_count])
-            # print("Проверка self.get_position()[0]: ", self.get_position()[0])
-            # print("Проверка self.get_position()[1]: ", self.get_position()[1])
+            # print("Test line_path[0, x_count]: ", line_path[0, x_count])
+            # print("Test self.get_position()[0]: ", self.get_position()[0])
+            # print("Test self.get_position()[1]: ", self.get_position()[1])
 
             if np.any(line_counts == -1):
                 return np.array([[-1.]])
@@ -1100,10 +1100,10 @@ class ConfocalLogic(GenericLogic):
                 all_data = np.zeros((x_len, len(line_counts[:, 0])), dtype=np.float64)
 
             # Save counts from middle of the ODMR range
-            print("Проверка len(self._ODMRL): ", len(self._ODMRL))
+            print("Test len(self._ODMRL): ", len(self._ODMRL))
             all_data[x_count, :] = line_counts[:, 0]
             all_data[x_count, 0] = np.average(line_counts[:, 0])
-            print("Проверка line_counts[len(self._ODMRL)//2, :]: ", line_counts[len(self._ODMRL)//2, :])
+            print("Test line_counts[len(self._ODMRL)//2, :]: ", line_counts[len(self._ODMRL)//2, :])
             # Overwrite the last column with maximum ODMR difference of the first scan channel
             i = line_counts[:, 0]
             j = i/np.amax(i)
@@ -1119,7 +1119,7 @@ class ConfocalLogic(GenericLogic):
             else:
                 all_data[x_count, 1] = 0
             #all_data[x_count, 1] = np.amax([np.amax(j) - np.average(j), np.amin(j) - np.average(j)]) #(np.sum(line_counts[:, 0]/np.max(line_counts[:, 0]))/len(line_counts[:, 0])-np.median(line_counts[:, 0]/np.max(line_counts[:, 0])))
-            print("Проверка all_data[x_count, -1]: ", all_data[x_count, -1])
+            print("Test all_data[x_count, -1]: ", all_data[x_count, -1])
             if all_data[x_count, -1] == -1:
                 self.log.error('Something went wrong with ODMR difference.')
                 return np.array([[-1.]])

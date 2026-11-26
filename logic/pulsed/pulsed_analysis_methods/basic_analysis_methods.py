@@ -177,12 +177,14 @@ class BasicPulseAnalyzer(PulseAnalyzerBase):
 
         @return numpy.ndarray, numpy.ndarray: analyzed data per laser pulse, error per laser pulse
         """
-        length = len(laser_data)
         if len(np.shape(laser_data)) > 1:
             data = np.mean(laser_data, axis=1)
+            bins = laser_data.shape[1]
+            error = np.sqrt(np.sum(laser_data, axis=1)) / bins if bins else np.zeros_like(data)
         else:
             data = np.ravel(laser_data)
-        return data, np.zeros_like(length)
+            error = np.sqrt(np.maximum(data, 0))
+        return data, error
 
     def analyse_mean_reference(self, laser_data, signal_start=0.0, signal_end=200e-9, norm_start=300e-9,
                           norm_end=500e-9):
@@ -232,7 +234,11 @@ class BasicPulseAnalyzer(PulseAnalyzerBase):
 
             signal_data[ii] = signal_mean - reference_mean
 
-            # calculate with respect to gaussian error 'evolution'
-            error_data[ii] = signal_data[ii] * np.sqrt(1 / abs(signal_sum) + 1 / abs(reference_sum))
+            # Independent Poisson uncertainty of the difference between two means.
+            signal_bins = max(signal_end_bin - signal_start_bin, 1)
+            reference_bins = max(norm_end_bin - norm_start_bin, 1)
+            error_data[ii] = np.sqrt(
+                max(signal_sum, 0) / signal_bins ** 2 +
+                max(reference_sum, 0) / reference_bins ** 2)
 
         return signal_data, error_data
